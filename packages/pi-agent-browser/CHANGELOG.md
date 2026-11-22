@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3
+
+### Patch Changes
+
+- fd63569: Stop crashing in `before_agent_start` when a run starts from a custom message, such as a subagent completion notification, that carries no user prompt. Such turns no longer append the browser system prompt.
+
 ## 0.1.2
 
 ### Patch Changes
