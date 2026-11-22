@@ -1,6 +1,6 @@
 {
   "name": "@ohgodtamit/pi-tps",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TPS stats widget with waterfall trace visualization for Pi",
   "repository": {
     "type": "git",

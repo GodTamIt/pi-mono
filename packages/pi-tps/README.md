@@ -29,7 +29,7 @@ provider's reported usage.
 ## Install
 
 ```bash
-pi install npm:@ohgodtamit/pi-tps@1.0.0
+pi install npm:@ohgodtamit/pi-tps@1.0.1
 ```
 
 Requires Node.js 22.22.2 or newer and Pi 0.84.0 or newer, with no peer dependency upper bound.

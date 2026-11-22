@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+### Patch Changes
+
+- 8628d1c: Relax Pi peer requirements to >=0.84.0, lowering the minimum and removing the upper bound.
+
 ## 1.0.0
 
 ### Major Changes
