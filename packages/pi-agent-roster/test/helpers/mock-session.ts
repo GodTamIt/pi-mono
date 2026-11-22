@@ -2,6 +2,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { Mock } from "vitest";
 import { vi } from "vitest";
 import type { SubagentSession } from "../../src/lifecycle/subagent-session.ts";
+import type { ContextUsageSnapshot } from "../../src/lifecycle/usage.ts";
 
 /** The core shape returned by `createMockSession`. */
 export interface MockSession {
@@ -75,6 +76,7 @@ export function createSubagentSessionStub(
     }),
     getConversation: vi.fn((): string => ""),
     getContextPercent: vi.fn((): number | null => null),
+    getContextUsage: vi.fn((): ContextUsageSnapshot | null => null),
     subscribe: vi.fn((fn: (event: unknown) => void): (() => void) => session.subscribe(fn)),
     getSessionStats: vi.fn(() => ({
       tokens: { input: 0, output: 0, cacheWrite: 0 },

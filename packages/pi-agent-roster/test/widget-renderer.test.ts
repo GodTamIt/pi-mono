@@ -135,8 +135,34 @@ describe("active-agent details", () => {
     expect(lines).toHaveLength(3);
     expect(lines[1]).toMatch(/running.*elapsed:.*turns:.*tools:.*context:.*stack:.*model:/);
     expect(lines[2]).toContain("inspect Unicode café 🚀 and report progress");
-    expect(text).not.toContain("thinking:");
     expect(text).not.toContain("activity:");
+  });
+
+  it("shows the thinking level next to the model when the wide row fits", () => {
+    const text = render([makeAgent()], 160).join("\n");
+    expect(text).toContain("model: anthropic/claude-opus (high)");
+  });
+
+  it("drops the thinking level before compacting other facts", () => {
+    const full = render([makeAgent()], 200)[1] ?? "";
+    const withoutThinking = full.replace(" (high)", "");
+    // Wide enough for every fact but not for the thinking suffix (+4 for the tree prefix).
+    const text = render([makeAgent()], visibleWidth(withoutThinking) + 4).join("\n");
+    expect(text).toContain("model: anthropic/claude-opus");
+    expect(text).not.toContain("(high)");
+    expect(text).toContain("elapsed:");
+  });
+
+  it("keeps the thinking level in the compact form when it fits", () => {
+    const text = render([makeAgent()], 96).join("\n");
+    expect(text).not.toContain("elapsed:");
+    expect(text).toContain("deep/opus (high)");
+  });
+
+  it("omits the thinking suffix when no thinking level is known", () => {
+    const text = render([makeAgent({ thinking: undefined })], 160).join("\n");
+    expect(text).toContain("model: anthropic/claude-opus");
+    expect(text).not.toContain("(undefined)");
   });
 
   it("labels unlimited turn budgets and unavailable context while retaining zero usage", () => {

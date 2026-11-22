@@ -21,7 +21,12 @@ import type { AgentInvocation, SessionMessage } from "../types.ts";
 import type { ChildLifecyclePublisher } from "./child-lifecycle.ts";
 import { emitChildSessionShutdown } from "./child-shutdown.ts";
 import { normalizeMaxTurns } from "./turn-limits.ts";
-import { getSessionContextPercent, type SessionStatsLike } from "./usage.ts";
+import {
+  type ContextUsageSnapshot,
+  getSessionContextPercent,
+  getSessionContextUsage,
+  type SessionStatsLike,
+} from "./usage.ts";
 
 /** Outcome of one turn loop. */
 export interface TurnLoopResult {
@@ -172,6 +177,11 @@ export class SubagentSession {
   /** Return the session context window utilization (0-100), or null when unavailable. */
   getContextPercent(): number | null {
     return getSessionContextPercent(this._session);
+  }
+
+  /** Return context-window tokens, size, and utilization, or null when unavailable. */
+  getContextUsage(): ContextUsageSnapshot | null {
+    return getSessionContextUsage(this._session);
   }
 
   /** Subscribe to session events. Satisfies `SubscribableSession`. */

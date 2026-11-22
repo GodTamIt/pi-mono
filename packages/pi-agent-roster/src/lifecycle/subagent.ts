@@ -25,7 +25,7 @@ import type { CreateSubagentSessionParams } from "./create-subagent-session.ts";
 import { RunListeners } from "./run-listeners.ts";
 import type { SubagentSession, TurnLoopResult } from "./subagent-session.ts";
 import { SubagentState, type SubagentStatus } from "./subagent-state.ts";
-import type { LifetimeUsage } from "./usage.ts";
+import type { ContextUsageSnapshot, LifetimeUsage } from "./usage.ts";
 import type { WorkspaceProvider } from "./workspace.ts";
 import { WorkspaceBracket } from "./workspace-bracket.ts";
 
@@ -258,6 +258,11 @@ export class Subagent {
   /** Return the session context window utilization (0-100), or null if unavailable. */
   getContextPercent(): number | null {
     return this.subagentSession?.getContextPercent() ?? null;
+  }
+
+  /** Return context-window tokens, size, and utilization, or null if unavailable. */
+  getContextUsage(): ContextUsageSnapshot | null {
+    return this.subagentSession?.getContextUsage() ?? null;
   }
 
   /**

@@ -235,7 +235,12 @@ export class AgentTool {
     const getRecord = (id: string) => this.manager.getRecord(id);
 
     const guidelines = [
-      "- Foreground calls serialize; use run_in_background for parallel work.",
+      "- Foreground calls block you and the user until the child finishes; use them only for " +
+        "short tasks whose result you need immediately.",
+      "- Prefer run_in_background for long or parallel work. After launching, keep working or " +
+        "end your turn: you are notified automatically when it completes, and the user can " +
+        "keep talking to you meanwhile. Do not poll or wait on it unless your very next step " +
+        "requires the result.",
       ...this.agentGuidelines,
     ].join("\n");
 
@@ -306,7 +311,9 @@ ${guidelines}
           run_in_background: Type.Optional(
             Type.Boolean({
               description:
-                "Set to true to run in background. Returns agent ID immediately. You will be notified when it completes.",
+                "Set to true to run in background. Returns agent ID immediately. You will be " +
+                "notified automatically when it completes, so end your turn or continue other " +
+                "work rather than waiting.",
             }),
           ),
           resume: Type.Optional(

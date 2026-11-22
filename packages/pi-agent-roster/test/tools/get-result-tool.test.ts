@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
-import { GetResultTool, type GetResultToolManager } from "../../src/tools/get-result-tool.ts";
+import {
+  GetResultTool,
+  type GetResultToolContext,
+  type GetResultToolManager,
+  PENDING_MESSAGE_POLL_MS,
+  WAIT_YIELDED_NOTE,
+} from "../../src/tools/get-result-tool.ts";
 import type { Subagent } from "../../src/types.ts";
 import { createTestSubagent, makeStubRuntime } from "../helpers/make-subagent.ts";
 import {
@@ -20,10 +26,30 @@ async function execute(
   manager: GetResultToolManager,
   params: { agent_id: string; wait?: boolean; verbose?: boolean },
   signal: AbortSignal = new AbortController().signal,
+  ctx: GetResultToolContext = STUB_CTX,
 ) {
   const tool = new GetResultTool(manager, testRegistry);
-  return tool.execute("tc-1", params, signal, undefined, STUB_CTX);
+  return tool.execute("tc-1", params, signal, undefined, ctx);
 }
+
+/** A running record whose child never settles, so only an interrupt or yield ends a wait. */
+function neverSettlingRecord(): Subagent {
+  const sessionStub = createSubagentSessionStub();
+  sessionStub.runTurnLoop.mockReturnValue(new Promise<never>(() => {}));
+  const record = createTestSubagent({
+    status: "running",
+    completedAt: undefined,
+    runtime: makeStubRuntime({
+      createSubagentSession: async () => toSubagentSession(sessionStub),
+    }),
+  });
+  record.start();
+  return record;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("GetResultTool", () => {
   it("returns a strict result-query schema", () => {
@@ -192,5 +218,85 @@ describe("GetResultTool", () => {
     const result = await execute(makeManager(records), { agent_id: "agent-1", verbose: true });
     expect(result.content[0]?.text).toContain("Full transcript available at: /tasks/agent.jsonl");
     expect(result.content[0]?.text).not.toContain("--- Agent Conversation ---");
+  });
+
+  it("stops waiting when the user queues a message, leaving the agent running", async () => {
+    vi.useFakeTimers();
+    const record = neverSettlingRecord();
+    const records = new Map([["agent-1", record]]);
+    let pending = false;
+    const ctx: GetResultToolContext = { hasPendingMessages: () => pending };
+
+    let settled = false;
+    const resultPromise = execute(
+      makeManager(records),
+      { agent_id: "agent-1", wait: true },
+      new AbortController().signal,
+      ctx,
+    ).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(PENDING_MESSAGE_POLL_MS * 4);
+    expect(settled).toBe(false);
+
+    pending = true;
+    await vi.advanceTimersByTimeAsync(PENDING_MESSAGE_POLL_MS);
+    const result = await resultPromise;
+
+    const text = result.content[0]?.text ?? "";
+    expect(text.startsWith(WAIT_YIELDED_NOTE)).toBe(true);
+    expect(text).toContain("Status: running");
+    expect(record.isActive()).toBe(true);
+    expect(record.consumed).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("returns immediately when a user message is already queued", async () => {
+    const record = neverSettlingRecord();
+    const records = new Map([["agent-1", record]]);
+    const result = await execute(
+      makeManager(records),
+      { agent_id: "agent-1", wait: true },
+      new AbortController().signal,
+      { hasPendingMessages: () => true },
+    );
+    expect(result.content[0]?.text).toContain(WAIT_YIELDED_NOTE);
+    expect(record.consumed).toBe(false);
+  });
+
+  it("treats a stale context as having no pending messages", async () => {
+    const record = neverSettlingRecord();
+    const controller = new AbortController();
+    const records = new Map([["agent-1", record]]);
+    const resultPromise = execute(
+      makeManager(records),
+      { agent_id: "agent-1", wait: true },
+      controller.signal,
+      {
+        hasPendingMessages: () => {
+          throw new Error("stale extension context");
+        },
+      },
+    );
+    controller.abort();
+    const result = await resultPromise;
+    expect(result.content[0]?.text).not.toContain(WAIT_YIELDED_NOTE);
+    expect(result.content[0]?.text).toContain("Status: running");
+  });
+
+  it("does not add the yield note when the parent interrupt ends the wait", async () => {
+    const record = neverSettlingRecord();
+    const controller = new AbortController();
+    const records = new Map([["agent-1", record]]);
+    const resultPromise = execute(
+      makeManager(records),
+      { agent_id: "agent-1", wait: true },
+      controller.signal,
+      { hasPendingMessages: () => false },
+    );
+    controller.abort();
+    const result = await resultPromise;
+    expect(result.content[0]?.text).not.toContain(WAIT_YIELDED_NOTE);
   });
 });

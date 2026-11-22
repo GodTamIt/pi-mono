@@ -10,7 +10,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentConfigLookup } from "../config/agent-types.ts";
 import { isRunningStatus, type SubagentStatus } from "../lifecycle/subagent-state.ts";
-import type { AgentSessionEvent, SessionMessage, SubagentType } from "../types.ts";
+import type { ContextUsageSnapshot, LifetimeUsage } from "../lifecycle/usage.ts";
+import type { AgentInvocation, AgentSessionEvent, SessionMessage, SubagentType } from "../types.ts";
 import { formatDuration, getDisplayName } from "./display.ts";
 
 export interface NavigableSubagent {
@@ -25,9 +26,31 @@ export interface NavigableSubagent {
   readonly responseText: string;
   readonly agentMessages: readonly SessionMessage[];
   readonly outputFile: string | undefined;
+  readonly lifetimeUsage?: Readonly<LifetimeUsage> | undefined;
+  readonly compactionCount?: number | undefined;
+  readonly turnCount?: number | undefined;
+  readonly maxTurns?: number | undefined;
+  readonly invocation?: AgentInvocation | undefined;
   isSessionReady(): boolean;
   subscribeToUpdates(fn: (event: AgentSessionEvent) => void): (() => void) | undefined;
   getToolDefinition(name: string): ToolDefinition | undefined;
+  getContextUsage?(): ContextUsageSnapshot | null;
+}
+
+/** Live run statistics for the transcript header, re-read on every render. */
+export interface TranscriptStats {
+  readonly status: SubagentStatus;
+  readonly duration: string;
+  readonly toolUses: number;
+  readonly turnCount: number | undefined;
+  readonly maxTurns: number | undefined;
+  readonly stack: string | undefined;
+  readonly model: string | undefined;
+  readonly thinking: string | undefined;
+  /** Null once the child session is released; the snapshot has no live window. */
+  readonly context: ContextUsageSnapshot | null;
+  readonly compactionCount: number;
+  readonly lifetimeUsage: Readonly<LifetimeUsage> | undefined;
 }
 
 export interface NavigationIdentity {
@@ -46,7 +69,12 @@ export interface NavigationIdentity {
 export type NavigationEntry = NavigationIdentity &
   (
     | { readonly kind: "live"; readonly record: NavigableSubagent }
-    | { readonly kind: "snapshot"; readonly outputFile: string }
+    | {
+        readonly kind: "snapshot";
+        readonly outputFile: string;
+        /** The record outlives its released session and still carries run statistics. */
+        readonly record: NavigableSubagent;
+      }
   );
 
 export interface StreamingState {
@@ -84,6 +112,7 @@ export function listNavigableAgents(
         key: `snapshot:${record.id}`,
         kind: "snapshot",
         outputFile: record.outputFile,
+        record,
         sourceLabel: "released snapshot",
       });
     }
@@ -114,6 +143,29 @@ export function liveSource(record: NavigableSubagent): TranscriptSource {
         ? { activeTools: record.activeTools, responseText: record.responseText }
         : undefined,
     getToolDefinition: (name) => record.getToolDefinition(name),
+  };
+}
+
+/** Read the record's current run statistics. */
+export function readTranscriptStats(record: NavigableSubagent): TranscriptStats {
+  let context: ContextUsageSnapshot | null = null;
+  try {
+    context = record.getContextUsage?.() ?? null;
+  } catch {
+    context = null;
+  }
+  return {
+    status: record.status,
+    duration: formatDuration(record.startedAt, record.completedAt),
+    toolUses: record.toolUses,
+    turnCount: record.turnCount,
+    maxTurns: record.maxTurns,
+    stack: record.invocation?.stack,
+    model: record.invocation?.modelName,
+    thinking: record.invocation?.thinking,
+    context,
+    compactionCount: record.compactionCount ?? 0,
+    lifetimeUsage: record.lifetimeUsage,
   };
 }
 

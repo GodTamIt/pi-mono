@@ -18,7 +18,8 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { AgentConfigLookup } from "../config/agent-types.ts";
-import { sanitizeTerminalText } from "./display.ts";
+import type { ContextUsageSnapshot } from "../lifecycle/usage.ts";
+import { formatContextPercent, sanitizeTerminalText } from "./display.ts";
 import { type RosterPickerItem, showRosterPicker } from "./roster-picker.ts";
 import {
   fileSnapshotSource,
@@ -26,13 +27,19 @@ import {
   liveSource,
   type NavigableSubagent,
   type NavigationIdentity,
+  readTranscriptStats,
   type TranscriptSource,
+  type TranscriptStats,
 } from "./session-navigation.ts";
 import { TranscriptContent } from "./transcript-content.ts";
 
 const MIN_VIEWPORT = 3;
-const VIEWPORT_HEIGHT_PCT = 70;
-const MAX_OVERLAY_WIDTH = 120;
+const VIEWPORT_HEIGHT_PCT = 85;
+const OVERLAY_WIDTH_PCT = 90;
+/** Narrow terminals keep the previous fixed width (clamped to the terminal). */
+const MIN_OVERLAY_WIDTH = 120;
+const CONTEXT_BAR_WIDTH = 20;
+const MIN_CONTEXT_BAR_WIDTH = 70;
 
 type OverlayTheme = Pick<Theme, "bold" | "fg">;
 
@@ -66,6 +73,8 @@ export interface TranscriptOverlayOptions {
   done: (result: undefined) => void;
   cwd: string;
   markdownTheme: MarkdownTheme;
+  /** Live run statistics; when omitted the header shows identity only. */
+  stats?: (() => TranscriptStats) | undefined;
 }
 
 export class SessionNavigatorHandler {
@@ -124,12 +133,14 @@ export class SessionNavigatorHandler {
           done,
           cwd,
           markdownTheme: getMarkdownTheme(),
+          stats: () => readTranscriptStats(entry.record),
         }),
       {
         overlay: true,
         overlayOptions: {
           anchor: "center",
-          width: MAX_OVERLAY_WIDTH,
+          width: `${OVERLAY_WIDTH_PCT}%`,
+          minWidth: MIN_OVERLAY_WIDTH,
           maxHeight: `${VIEWPORT_HEIGHT_PCT}%`,
         },
       },
@@ -150,12 +161,23 @@ export class TranscriptOverlay implements Component {
   private readonly session: NavigationIdentity;
   private readonly done: (result: undefined) => void;
   private readonly content: TranscriptContent;
+  private readonly stats: (() => TranscriptStats) | undefined;
 
-  constructor({ tui, theme, source, session, done, cwd, markdownTheme }: TranscriptOverlayOptions) {
+  constructor({
+    tui,
+    theme,
+    source,
+    session,
+    done,
+    cwd,
+    markdownTheme,
+    stats,
+  }: TranscriptOverlayOptions) {
     this.tui = tui;
     this.theme = theme;
     this.session = session;
     this.done = done;
+    this.stats = stats;
     this.content = new TranscriptContent({ tui, cwd, markdownTheme, source });
     this.unsubscribe = source.subscribe((event) => {
       if (this.closed) return;
@@ -252,7 +274,9 @@ export class TranscriptOverlay implements Component {
 
   private header(width: number): string[] {
     const available = Math.max(1, width);
-    const identity = `${sanitizeTerminalText(this.session.name)} · ${this.session.status}`;
+    const stats = this.readStats();
+    const status = stats?.status ?? this.session.status;
+    const identity = `${sanitizeTerminalText(this.session.name)} · ${status}`;
     const metadata = `ID ${sanitizeTerminalText(this.session.id)} · ${sanitizeTerminalText(this.session.sourceLabel)}`;
     const lines =
       available >= 20 && available < 60
@@ -270,7 +294,84 @@ export class TranscriptOverlay implements Component {
         ),
       );
     }
+    if (stats && available >= 20) {
+      lines.push(...this.statsLines(stats, available));
+    }
     return lines;
+  }
+
+  private readStats(): TranscriptStats | undefined {
+    try {
+      return this.stats?.();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Context occupancy, run facts, and lifetime usage, packed at semantic boundaries. */
+  private statsLines(stats: TranscriptStats, width: number): string[] {
+    const dim = (text: string) => this.theme.fg("dim", text);
+    const separator = dim(" · ");
+
+    const contextParts = [this.contextSummary(stats.context)];
+    const percent = stats.context?.percent ?? null;
+    if (percent !== null) {
+      contextParts.push(this.theme.fg(contextColor(percent), formatContextPercent(percent)));
+      if (width >= MIN_CONTEXT_BAR_WIDTH) contextParts.push(this.contextBar(percent));
+    }
+    const free = freeTokens(stats.context);
+    if (free !== undefined) contextParts.push(dim(`free: ${compactCount(free)}`));
+    contextParts.push(dim(`compactions: ${stats.compactionCount}`));
+
+    const model = stats.model ? sanitizeTerminalText(stats.model) : undefined;
+    const thinking = stats.thinking ? sanitizeTerminalText(stats.thinking) : undefined;
+    const runParts = [
+      model ? `model: ${model}${thinking ? ` (${thinking})` : ""}` : undefined,
+      !model && thinking ? `thinking: ${thinking}` : undefined,
+      stats.stack ? `stack: ${sanitizeTerminalText(stats.stack)}` : undefined,
+      stats.turnCount !== undefined
+        ? `turns: ${stats.turnCount}/${stats.maxTurns ?? "∞"}`
+        : undefined,
+      `tools: ${stats.toolUses}`,
+      `elapsed: ${stats.duration}`,
+    ]
+      .filter((part): part is string => part !== undefined)
+      .map(dim);
+
+    const usage = stats.lifetimeUsage;
+    const usageParts = usage
+      ? [
+          `tokens: ${compactCount(usage.input)} in`,
+          `${compactCount(usage.output)} out`,
+          `${compactCount(usage.cacheWrite)} cache write`,
+          `${compactCount(usage.input + usage.output + usage.cacheWrite)} total`,
+        ].map(dim)
+      : [];
+
+    const rows = [
+      ...packParts(contextParts, separator, width),
+      ...packParts(runParts, separator, width),
+      ...packParts(usageParts, separator, width),
+    ];
+    // Narrow panes keep a bounded header so the transcript viewport survives.
+    return width < 60 ? rows.slice(0, 3) : rows;
+  }
+
+  private contextSummary(context: ContextUsageSnapshot | null): string {
+    const dim = (text: string) => this.theme.fg("dim", text);
+    if (!context) return dim("context: unavailable");
+    const used = context.tokens === null ? "?" : compactCount(context.tokens);
+    const window = context.contextWindow ? ` / ${compactCount(context.contextWindow)}` : "";
+    return `${dim("context: ")}${used}${window}${dim(" tokens")}`;
+  }
+
+  private contextBar(percent: number): string {
+    const clamped = Math.max(0, Math.min(100, percent));
+    const filled = Math.round((clamped / 100) * CONTEXT_BAR_WIDTH);
+    return (
+      this.theme.fg(contextColor(percent), "█".repeat(filled)) +
+      this.theme.fg("dim", "░".repeat(CONTEXT_BAR_WIDTH - filled))
+    );
   }
 
   private footer(width: number, totalLines: number, visibleStart: number): string[] {
@@ -294,10 +395,7 @@ export class TranscriptOverlay implements Component {
   }
 
   private inputWidth(): number {
-    return (
-      this.renderedInnerWidth ??
-      Math.max(1, Math.min(MAX_OVERLAY_WIDTH, this.tui.terminal.columns) - 4)
-    );
+    return this.renderedInnerWidth ?? Math.max(1, overlayWidth(this.tui.terminal.columns) - 4);
   }
 
   private viewportHeight(headerLines: number, footerLines: number): number {
@@ -318,4 +416,45 @@ function boundedWrap(text: string, width: number, maxLines: number): string[] {
 function clipToWidth(text: string, width: number, ellipsis?: string): string {
   const clipped = truncateToWidth(text, width, ellipsis);
   return text.includes("\u001b") ? clipped : stripTerminalSequences(clipped);
+}
+
+/** Mirror pi-tui's overlay layout for the configured width options. */
+function overlayWidth(columns: number): number {
+  const percentWidth = Math.floor((columns * OVERLAY_WIDTH_PCT) / 100);
+  return Math.max(1, Math.min(columns, Math.max(percentWidth, MIN_OVERLAY_WIDTH)));
+}
+
+/** Thresholds match the token annotations elsewhere: <70% calm, 70–85% warning, ≥85% error. */
+function contextColor(percent: number): "accent" | "warning" | "error" {
+  return percent >= 85 ? "error" : percent >= 70 ? "warning" : "accent";
+}
+
+function freeTokens(context: ContextUsageSnapshot | null): number | undefined {
+  if (!context || context.tokens === null || context.contextWindow === undefined) return undefined;
+  return Math.max(0, context.contextWindow - context.tokens);
+}
+
+/** Token count without a unit: "950", "33.8k", "1.2M". */
+function compactCount(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return `${count}`;
+}
+
+/** Pack parts into rows, breaking only between parts; an over-wide part is clipped. */
+function packParts(parts: readonly string[], separator: string, width: number): string[] {
+  const rows: string[] = [];
+  let row = "";
+  for (const part of parts) {
+    const safePart = visibleWidth(part) <= width ? part : clipToWidth(part, width);
+    const candidate = row ? `${row}${separator}${safePart}` : safePart;
+    if (row && visibleWidth(candidate) > width) {
+      rows.push(row);
+      row = safePart;
+    } else {
+      row = candidate;
+    }
+  }
+  if (row) rows.push(row);
+  return rows;
 }

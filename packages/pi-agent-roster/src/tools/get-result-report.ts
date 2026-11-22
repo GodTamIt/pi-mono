@@ -49,8 +49,8 @@ export function renderStatsParts(report: AgentReport): string[] {
 
 /** Select the per-status body: running note, error line, or trimmed result. */
 export function renderReportBody(report: AgentReport): string {
-  if (report.status === "running")
-    return "Agent is still running. Use wait: true or check back later.";
+  if (report.status === "running" || report.status === "queued")
+    return `Agent is still ${report.status}. You will be notified automatically when it completes; continue other work or end your turn instead of waiting.`;
   if (report.status === "error") return `Error: ${report.error}`;
   if (report.stoppedWhileQueued)
     return "Agent was stopped while queued and never started. No work was performed.";

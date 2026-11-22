@@ -87,22 +87,33 @@ function shortModel(model: string | undefined): string {
     .replace(/-\d+(?:-\d+)*$/, "");
 }
 
-function activeMetadata(agent: WidgetAgent, now: number, compact: boolean): string[] {
+type MetadataDensity = "wide" | "wide-no-thinking" | "compact" | "compact-no-thinking";
+
+function activeMetadata(agent: WidgetAgent, now: number, density: MetadataDensity): string[] {
   const elapsed = formatMs(now - agent.startedAt);
   const turns = `${agent.turnCount}/${agent.maxTurns ?? "∞"}`;
   const context = agent.contextPercent == null ? "?" : formatContextPercent(agent.contextPercent);
   const stack = sanitizeTerminalText(agent.stack ?? "—");
   const model = shortModel(agent.model);
-  if (compact) {
-    return [elapsed, `${GLYPHS.turns}${turns}`, `${agent.toolUses}t`, context, `${stack}/${model}`];
+  const thinking = agent.thinking ? sanitizeTerminalText(agent.thinking) : "";
+  if (density === "compact" || density === "compact-no-thinking") {
+    const withThinking = density === "compact" && thinking ? ` (${thinking})` : "";
+    return [
+      elapsed,
+      `${GLYPHS.turns}${turns}`,
+      `${agent.toolUses}t`,
+      context,
+      `${stack}/${model}${withThinking}`,
+    ];
   }
+  const modelText = sanitizeTerminalText(agent.model ?? "—");
   return [
     `elapsed: ${elapsed}`,
     `turns: ${turns}`,
     `tools: ${agent.toolUses}`,
     `context: ${context}`,
     `stack: ${stack}`,
-    `model: ${sanitizeTerminalText(agent.model ?? "—")}`,
+    density === "wide" && thinking ? `model: ${modelText} (${thinking})` : `model: ${modelText}`,
   ];
 }
 
@@ -147,7 +158,7 @@ export function renderRunningLines(
   theme: Theme,
 ): [header: string, activity: string] {
   const frame = SPINNER[spinnerFrame % SPINNER.length] ?? "";
-  const header = `${identity(agent, registry, theme, frame)} · ${activeMetadata(agent, Date.now(), false).join(" · ")}`;
+  const header = `${identity(agent, registry, theme, frame)} · ${activeMetadata(agent, Date.now(), "wide").join(" · ")}`;
   return [
     header,
     theme.fg("muted", `${GLYPHS.subLine} ${sanitizeTerminalText(agent.description)}`),
@@ -174,10 +185,21 @@ function activeBlock(
   const separator = theme.fg("dim", " · ");
   const withFacts = (facts: readonly string[]): string =>
     facts.length ? `${first}${separator}${theme.fg("dim", facts.join(" · "))}` : first;
-  const wide = withFacts(activeMetadata(agent, now, false));
-  let header = wide;
-  if (visibleWidth(wide) > contentWidth) {
-    const compact = activeMetadata(agent, now, true);
+  // The thinking level rides next to the model while it fits; it is the first
+  // detail given up at each density.
+  const densities: MetadataDensity[] = [
+    "wide",
+    "wide-no-thinking",
+    "compact",
+    "compact-no-thinking",
+  ];
+  let header = first;
+  for (const density of densities) {
+    header = withFacts(activeMetadata(agent, now, density));
+    if (visibleWidth(header) <= contentWidth) break;
+  }
+  if (visibleWidth(header) > contentWidth) {
+    const compact = activeMetadata(agent, now, "compact-no-thinking");
     // Drop trailing facts first so narrow rows retain the leading operational state.
     const dropOrder = [4, 3, 2, 1, 0];
     const dropped = new Set<number>();

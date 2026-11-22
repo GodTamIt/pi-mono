@@ -6,6 +6,18 @@ import { formatDuration, getDisplayName } from "../ui/display.ts";
 import { type AgentReport, formatAgentReport } from "./get-result-report.ts";
 import { formatLifetimeTokens, textResult } from "./helpers.ts";
 
+/** How often a wait re-checks for user messages queued behind it. */
+export const PENDING_MESSAGE_POLL_MS = 250;
+
+/** The slice of Pi's ExtensionContext a wait consults; absent in non-session callers. */
+export interface GetResultToolContext {
+  hasPendingMessages?(): boolean;
+}
+
+export const WAIT_YIELDED_NOTE =
+  "Stopped waiting because the user sent a message. The agent is still running and you will be " +
+  "notified automatically when it completes; respond to the user instead of waiting again.";
+
 // ---- Deps interfaces ----
 
 export interface GetResultToolManager {
@@ -25,7 +37,7 @@ export class GetResultTool {
     params: { agent_id: string; wait?: boolean | undefined; verbose?: boolean | undefined },
     signal: AbortSignal,
     _onUpdate: unknown,
-    _ctx: unknown,
+    ctx: GetResultToolContext | undefined,
   ) {
     const record = this.manager.getRecord(params.agent_id);
     if (!record) {
@@ -38,8 +50,12 @@ export class GetResultTool {
     // it is still awaitable — a queued agent counts, because scheduleVia()
     // captures its limiter promise at spawn. A parent interrupt ends the wait
     // without cancelling the agent, leaving the outcome uncollected below.
+    // A user message queued behind this tool call ends the wait the same way:
+    // Pi only delivers steering after the tool returns, so blocking here would
+    // hold the user's message until the child finished.
+    let yielded = false;
     if (params.wait) {
-      await record.waitUntilSettled(signal);
+      yielded = await waitYieldingToUser(record, signal, ctx);
     }
 
     // Pull-delivery edge: the parent is collecting the settled outcome here, so
@@ -49,7 +65,8 @@ export class GetResultTool {
       record.markConsumed();
     }
 
-    return textResult(formatAgentReport(this.buildReport(record, params.verbose)));
+    const report = formatAgentReport(this.buildReport(record, params.verbose));
+    return textResult(yielded && record.isActive() ? `${WAIT_YIELDED_NOTE}\n\n${report}` : report);
   }
 
   private buildReport(record: Subagent, verbose?: boolean): AgentReport {
@@ -82,7 +99,9 @@ export class GetResultTool {
       label: "Get Agent Result",
       promptSnippet: "Check status and retrieve results from a background agent.",
       description:
-        "Check status and retrieve results from a background agent. Use the agent ID returned by Agent with run_in_background.",
+        "Check status and retrieve results from a background agent. Use the agent ID returned " +
+        "by subagent with run_in_background. You are notified automatically when a background " +
+        "agent completes, so you rarely need to poll or wait.",
       parameters: Type.Object(
         {
           agent_id: Type.String({
@@ -91,7 +110,10 @@ export class GetResultTool {
           wait: Type.Optional(
             Type.Boolean({
               description:
-                "If true, wait for the agent to complete before returning. Default: false.",
+                "If true, block until the agent completes. Only use when your very next step " +
+                "cannot proceed without this result; otherwise end your turn or keep working, " +
+                "since completion is announced automatically. The wait ends early if the user " +
+                "sends a message. Default: false.",
             }),
           ),
           verbose: Type.Optional(
@@ -108,8 +130,39 @@ export class GetResultTool {
         params: { agent_id: string; wait?: boolean | undefined; verbose?: boolean | undefined },
         signal: AbortSignal,
         onUpdate: unknown,
-        ctx: unknown,
+        ctx: GetResultToolContext | undefined,
       ) => this.execute(toolCallId, params, signal, onUpdate, ctx),
     });
   }
+}
+
+/** Whether the parent has user messages queued; false when the context is unavailable or stale. */
+function hasPendingMessages(ctx: GetResultToolContext | undefined): boolean {
+  try {
+    return ctx?.hasPendingMessages?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wait for the record to settle, the parent to interrupt, or a user message to
+ * queue behind this call. Returns true when the wait yielded to a user message.
+ */
+async function waitYieldingToUser(
+  record: Pick<Subagent, "waitUntilSettled">,
+  signal: AbortSignal,
+  ctx: GetResultToolContext | undefined,
+): Promise<boolean> {
+  if (hasPendingMessages(ctx)) return true;
+  const yieldToUser = new AbortController();
+  const timer = setInterval(() => {
+    if (hasPendingMessages(ctx)) yieldToUser.abort();
+  }, PENDING_MESSAGE_POLL_MS);
+  try {
+    await record.waitUntilSettled(AbortSignal.any([signal, yieldToUser.signal]));
+  } finally {
+    clearInterval(timer);
+  }
+  return yieldToUser.signal.aborted && !signal.aborted;
 }

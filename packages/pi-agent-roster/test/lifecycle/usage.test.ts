@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   getLifetimeTotal,
   getSessionContextPercent,
+  getSessionContextUsage,
   getSessionTokens,
 } from "../../src/lifecycle/usage.ts";
 
@@ -55,6 +56,43 @@ describe("usage", () => {
         }),
       };
       expect(getSessionContextPercent(session)).toBe(25);
+    });
+  });
+
+  describe("getSessionContextUsage", () => {
+    const withUsage = (contextUsage: unknown) => ({
+      getSessionStats: () =>
+        ({ tokens: { input: 1, output: 1, cacheWrite: 0 }, contextUsage }) as never,
+    });
+
+    it("returns tokens, window, and percent from upstream stats", () => {
+      expect(
+        getSessionContextUsage(withUsage({ tokens: 50_000, contextWindow: 200_000, percent: 25 })),
+      ).toEqual({ tokens: 50_000, contextWindow: 200_000, percent: 25 });
+    });
+
+    it("keeps an unknown token count while preserving the window", () => {
+      expect(
+        getSessionContextUsage(withUsage({ tokens: null, contextWindow: 200_000, percent: null })),
+      ).toEqual({ tokens: null, contextWindow: 200_000, percent: null });
+    });
+
+    it("drops a non-positive window", () => {
+      expect(
+        getSessionContextUsage(withUsage({ tokens: 5, contextWindow: 0, percent: null })),
+      ).toEqual({ tokens: 5, contextWindow: undefined, percent: null });
+    });
+
+    it("returns null without a session, without usage, or when stats throw", () => {
+      expect(getSessionContextUsage(undefined)).toBeNull();
+      expect(getSessionContextUsage(withUsage(undefined))).toBeNull();
+      expect(
+        getSessionContextUsage({
+          getSessionStats: (): never => {
+            throw new Error("nope");
+          },
+        }),
+      ).toBeNull();
     });
   });
 

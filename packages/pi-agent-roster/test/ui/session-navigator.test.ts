@@ -3,7 +3,7 @@ import { type Component, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
 import type { SessionMessage } from "../../src/types.ts";
-import type { TranscriptSource } from "../../src/ui/session-navigation.ts";
+import type { TranscriptSource, TranscriptStats } from "../../src/ui/session-navigation.ts";
 import { SessionNavigatorHandler, TranscriptOverlay } from "../../src/ui/session-navigator.ts";
 import { makeNavigable } from "../helpers/make-navigable.ts";
 import { fakeSource, mockTui } from "../helpers/transcript-fixtures.ts";
@@ -21,8 +21,30 @@ function ansiTheme() {
   };
 }
 
+function makeStats(overrides: Partial<TranscriptStats> = {}): TranscriptStats {
+  return {
+    status: "running",
+    duration: "65.0s (running)",
+    toolUses: 12,
+    turnCount: 4,
+    maxTurns: undefined,
+    stack: "deep",
+    model: "anthropic/claude-opus",
+    thinking: "high",
+    context: { tokens: 45_200, contextWindow: 200_000, percent: 22.6 },
+    compactionCount: 1,
+    lifetimeUsage: { input: 120_000, output: 8_400, cacheWrite: 30_000 },
+    ...overrides,
+  };
+}
+
 function makeOverlay(
-  opts: { source?: TranscriptSource; done?: (r: undefined) => void; tui?: TUI } = {},
+  opts: {
+    source?: TranscriptSource;
+    done?: (r: undefined) => void;
+    tui?: TUI;
+    stats?: () => TranscriptStats;
+  } = {},
 ) {
   return new TranscriptOverlay({
     tui: opts.tui ?? mockTui(),
@@ -41,6 +63,7 @@ function makeOverlay(
     done: opts.done ?? vi.fn(),
     cwd: "/test/cwd",
     markdownTheme: getMarkdownTheme(),
+    stats: opts.stats,
   });
 }
 
@@ -270,6 +293,106 @@ describe("TranscriptOverlay", () => {
   });
 });
 
+describe("TranscriptOverlay stats header", () => {
+  it("shows context occupancy, run facts, and lifetime usage when wide", () => {
+    const text = makeOverlay({ stats: () => makeStats() })
+      .render(140)
+      .join("\n");
+    expect(text).toContain("context: 45.2k / 200.0k tokens");
+    expect(text).toContain("22.6%");
+    expect(text).toContain("█".repeat(5));
+    expect(text).toContain("free: 154.8k");
+    expect(text).toContain("compactions: 1");
+    expect(text).toContain("model: anthropic/claude-opus (high)");
+    expect(text).toContain("stack: deep");
+    expect(text).toContain("turns: 4/∞");
+    expect(text).toContain("tools: 12");
+    expect(text).toContain("tokens: 120.0k in");
+    expect(text).toContain("158.4k total");
+  });
+
+  it("re-reads stats on every render so live status and context update", () => {
+    let stats = makeStats();
+    const overlay = makeOverlay({ stats: () => stats });
+    expect(overlay.render(140).join("\n")).toContain("Agent · running");
+    stats = makeStats({
+      status: "completed",
+      context: { tokens: 180_000, contextWindow: 200_000, percent: 90 },
+    });
+    const text = overlay.render(140).join("\n");
+    expect(text).toContain("Agent · completed");
+    expect(text).toContain("90%");
+  });
+
+  it("colors the fill by threshold", () => {
+    const fg = vi.fn((_color: string, text: string) => text);
+    new TranscriptOverlay({
+      tui: mockTui(),
+      theme: { fg, bold: (text: string) => text },
+      source: fakeSource(),
+      session: {
+        key: "live:child-1",
+        id: "child-1",
+        name: "Agent",
+        description: "",
+        status: "running",
+        duration: "2.0s",
+        toolUses: 1,
+        sourceLabel: "live session",
+      },
+      done: vi.fn(),
+      cwd: "/test/cwd",
+      markdownTheme: getMarkdownTheme(),
+      stats: () => makeStats({ context: { tokens: 180_000, contextWindow: 200_000, percent: 90 } }),
+    }).render(140);
+    expect(fg).toHaveBeenCalledWith("error", "90%");
+  });
+
+  it("labels unknown tokens and a released session without inventing numbers", () => {
+    const unknown = makeOverlay({
+      stats: () => makeStats({ context: { tokens: null, contextWindow: 200_000, percent: null } }),
+    })
+      .render(140)
+      .join("\n");
+    expect(unknown).toContain("context: ? / 200.0k tokens");
+    expect(unknown).not.toContain("free:");
+
+    const released = makeOverlay({ stats: () => makeStats({ context: null }) })
+      .render(140)
+      .join("\n");
+    expect(released).toContain("context: unavailable");
+    expect(released).toContain("tokens: 120.0k in");
+  });
+
+  it.each([24, 40, 60, 80, 120, 200])("keeps the stats header within %i columns", (width) => {
+    const lines = makeOverlay({ tui: mockTui(40, width), stats: () => makeStats() }).render(width);
+    expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+    if (width < 70) expect(lines.join("\n")).not.toContain("░");
+  });
+
+  it("bounds the narrow stats header so the viewport keeps its minimum", () => {
+    const lines = makeOverlay({ tui: mockTui(14, 40), stats: () => makeStats() }).render(40);
+    const dividers = lines
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => line.startsWith("│ ") && line.includes("────"));
+    const [beforeViewport, afterViewport] = dividers;
+    if (!beforeViewport || !afterViewport) throw new Error("viewport dividers missing");
+    expect(afterViewport.index - beforeViewport.index - 1).toBeGreaterThanOrEqual(3);
+  });
+
+  it("falls back to identity-only chrome when the stats reader throws", () => {
+    const text = makeOverlay({
+      stats: () => {
+        throw new Error("record disposed");
+      },
+    })
+      .render(80)
+      .join("\n");
+    expect(text).toContain("Agent · running");
+    expect(text).not.toContain("context:");
+  });
+});
+
 describe("SessionNavigatorHandler", () => {
   function makeUI(pickerResult?: string) {
     return {
@@ -345,7 +468,11 @@ describe("SessionNavigatorHandler", () => {
     const messages = [
       { role: "assistant", content: [{ type: "text", text: "picked agent reply" }] },
     ] as unknown as SessionMessage[];
-    const record = makeNavigable({ agentMessages: messages });
+    const record = makeNavigable({
+      agentMessages: messages,
+      compactionCount: 2,
+      getContextUsage: () => ({ tokens: 1_000, contextWindow: 10_000, percent: 10 }),
+    });
     const ui = makeUI("live:agent-1");
 
     await new SessionNavigatorHandler().handle({
@@ -362,7 +489,7 @@ describe("SessionNavigatorHandler", () => {
     const overlayCall = ui.custom.mock.calls[1];
     if (!overlayCall) throw new Error("overlay call missing");
     expect(overlayCall[1]).toMatchObject({
-      overlayOptions: { width: 120, maxHeight: "70%" },
+      overlayOptions: { width: "90%", minWidth: 120, maxHeight: "85%" },
     });
     const picker = renderCapturedPicker(ui).join("\n");
     expect(picker).toContain("Agent · completed");
@@ -374,6 +501,9 @@ describe("SessionNavigatorHandler", () => {
     expect(record.getToolDefinition).not.toHaveBeenCalled();
     // Invoke the captured component factory and render to confirm it is sourced from the picked record.
     expect(renderCapturedOverlay(ui).some((l) => l.includes("picked agent reply"))).toBe(true);
+    const overlay = renderCapturedOverlay(ui).join("\n");
+    expect(overlay).toContain("context: 1.0k / 10.0k tokens");
+    expect(overlay).toContain("compactions: 2");
   });
 
   it("selects duplicate display labels by stable child key", async () => {

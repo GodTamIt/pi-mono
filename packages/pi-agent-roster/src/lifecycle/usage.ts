@@ -24,7 +24,19 @@ export function addUsage(into: LifetimeUsage, delta: LifetimeUsage): void {
 /** Minimal shape we read from upstream `getSessionStats()`. */
 export type SessionStatsLike = {
   tokens: { input: number; output: number; cacheWrite: number };
-  contextUsage?: { percent: number | null };
+  contextUsage?:
+    | { percent: number | null; tokens?: number | null; contextWindow?: number | undefined }
+    | undefined;
+};
+
+/** Context-window occupancy of the current session window. */
+export type ContextUsageSnapshot = {
+  /** Estimated tokens in context, or null when unknown (e.g. right after compaction). */
+  tokens: number | null;
+  /** Model context window in tokens, or undefined when the model does not report one. */
+  contextWindow: number | undefined;
+  /** Occupancy 0–100, or null when tokens is unknown. */
+  percent: number | null;
 };
 export type SessionLike = { getSessionStats(): SessionStatsLike };
 
@@ -59,6 +71,24 @@ export function getSessionContextPercent(session: SessionLike | undefined): numb
   if (!session) return null;
   try {
     return session.getSessionStats().contextUsage?.percent ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Context-window occupancy, or null when the session or its stats are unavailable. */
+export function getSessionContextUsage(
+  session: SessionLike | undefined,
+): ContextUsageSnapshot | null {
+  if (!session) return null;
+  try {
+    const usage = session.getSessionStats().contextUsage;
+    if (!usage) return null;
+    const contextWindow =
+      typeof usage.contextWindow === "number" && usage.contextWindow > 0
+        ? usage.contextWindow
+        : undefined;
+    return { tokens: usage.tokens ?? null, contextWindow, percent: usage.percent };
   } catch {
     return null;
   }

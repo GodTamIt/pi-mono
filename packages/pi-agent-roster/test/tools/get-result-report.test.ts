@@ -66,7 +66,9 @@ describe("renderStatsParts", () => {
 describe("renderReportBody", () => {
   it("shows a still-running note for running status", () => {
     const body = renderReportBody(makeReport({ status: "running", result: undefined }));
-    expect(body).toBe("Agent is still running. Use wait: true or check back later.");
+    expect(body).toBe(
+      "Agent is still running. You will be notified automatically when it completes; continue other work or end your turn instead of waiting.",
+    );
   });
 
   it("shows the error message for error status", () => {

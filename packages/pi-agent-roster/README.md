@@ -200,7 +200,8 @@ The `subagent` tool runs a child as a Pi `AgentSession` in the same process.
 - **Foreground** calls start immediately, bypass the background queue, stream an inline status row, and return the final text.
 - **Background** calls return an ID immediately. A FIFO limiter admits four by default; excess work remains visibly queued.
 - **Steering** reaches a running child after its current tool execution. Messages sent before session creation are buffered.
-- **Collection** through `get_subagent_result` can poll or wait. Collecting a settled result suppresses duplicate completion nudges.
+- **Completion** of a background child sends the parent a task notification that starts a new turn when the parent is idle, so the parent can end its turn instead of blocking while you keep talking to it. The tool guidance steers the model toward this pattern.
+- **Collection** through `get_subagent_result` can poll or wait. A wait stops early, leaving the child running, as soon as you queue a message for the parent, so a long wait never holds back your input. Collecting a settled result suppresses duplicate completion nudges.
 - **Resume** re-prompts only that child's own history. A released live session is reconstructed from its persisted child transcript.
 
 A finite `max_turns` first sends a wrap-up message. `grace_turns` controls how many additional turns are allowed before a hard abort; an unlimited grace period never hard-aborts for the soft limit. Invocation values override agent values, which override project/global defaults.
@@ -290,9 +291,9 @@ The exported `pi-agent-roster/settings` entry point also provides the generic ty
 The UI is designed to stay useful at both wide and narrow terminal widths:
 
 - Foreground children update their native tool row in place.
-- Background children appear in an above-editor tree with state, stack, model, thinking, turns, usage, context fill, compactions, task, and current activity. The tree is capped and summarizes hidden rows.
+- Background children appear in an above-editor tree with state, elapsed time, turns, tool uses, context fill, stack, and model, with the thinking level beside the model when the row has room. The tree is capped and summarizes hidden rows.
 - Pi's default `Ctrl+O` binding (`app.tools.expand`) expands or collapses tool output. An expanded subagent row includes task and session IDs, timing, budgets, activity history, and current/final output, with a pointer to the full transcript viewer.
-- `/subagents:sessions` opens a searchable picker followed by a read-only overlay. Live sessions stream; released sessions load their JSONL snapshot.
+- `/subagents:sessions` opens a searchable picker followed by a read-only overlay that uses up to 90% of the terminal width (at least 120 columns, clamped to the terminal) and 85% of its height. Live sessions stream; released sessions load their JSONL snapshot. The header shows context-window tokens against the model window, fill percentage with a bar on wide panes, free tokens, compactions, model and thinking level, stack, turns, tool uses, elapsed time, and lifetime input/output/cache-write tokens.
 
 Viewer controls are `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`, and `q`, `Esc`, or `Ctrl+C` to close. Footer hints shorten at narrow widths.
 
