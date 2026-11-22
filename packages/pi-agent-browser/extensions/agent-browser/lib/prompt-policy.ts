@@ -307,7 +307,13 @@ function getMessageText(content: unknown): string {
     .join("\n");
 }
 
-export function shouldAppendBrowserSystemPrompt(prompt: string): boolean {
+/**
+ * Whether a turn's user prompt calls for the browser system prompt. Runs that a
+ * custom message starts (for example a subagent completion notification) carry
+ * no user prompt in newer Pi releases, so a missing prompt never matches.
+ */
+export function shouldAppendBrowserSystemPrompt(prompt: string | undefined): boolean {
+  if (typeof prompt !== "string") return false;
   const normalizedPrompt = prompt.trim();
   if (normalizedPrompt.length === 0) {
     return false;

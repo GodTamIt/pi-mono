@@ -75,6 +75,23 @@ test("agentBrowserExtension injects a compact essential browser prompt", () => {
   assert.match(text, /COMMAND_REFERENCE\.md/);
 });
 
+test("agentBrowserExtension skips the browser prompt on a custom-message turn without a prompt", async () => {
+  const harness = createExtensionHarness({ cwd: process.cwd(), prompt: "Inspect a page." });
+  // Pi 1.5 starts runs from custom messages (such as subagent completion
+  // notifications) with a trigger that has no `prompt` field.
+  const [customTurn] = await runExtensionEventResults<{ systemPrompt: string }>(
+    harness.handlers,
+    "before_agent_start",
+    {
+      messageType: "custom",
+      message: { role: "custom", customType: "subagent-notification", content: "done" },
+      systemPrompt: "Base system prompt",
+    },
+    harness.ctx,
+  );
+  assert.equal(customTurn, undefined);
+});
+
 test.skip("upstream prompt inventory remains available in installed docs", async () => {
   const isolatedHome = await mkdtemp(join(tmpdir(), "pi-agent-browser-guidance-test-"));
   await withPatchedEnv(

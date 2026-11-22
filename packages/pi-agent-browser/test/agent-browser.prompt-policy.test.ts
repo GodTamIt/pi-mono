@@ -434,6 +434,12 @@ test("buildPromptPolicy associates output intent with its path and rejects negat
   );
 });
 
+test("shouldAppendBrowserSystemPrompt treats a missing prompt as non-browser", () => {
+  assert.equal(shouldAppendBrowserSystemPrompt(undefined), false);
+  assert.equal(shouldAppendBrowserSystemPrompt(null as unknown as string), false);
+  assert.equal(shouldAppendBrowserSystemPrompt("   "), false);
+});
+
 test("shouldAppendBrowserSystemPrompt only targets clearly browser-oriented prompts", () => {
   assert.equal(
     shouldAppendBrowserSystemPrompt("Open https://example.com and take a snapshot."),

@@ -56,7 +56,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit --declaration false",
-    "unit": "tsx --test --test-concurrency=1 test/agent-browser.upstream-version.test.ts test/doctor.test.ts test/agent-browser.managed-session-policy-lock.test.ts test/agent-browser.prompt-policy.test.ts && tsx --test --test-name-pattern='process start identity discovery' test/agent-browser.process.test.ts && tsx --test --test-name-pattern='compact essential browser prompt' test/agent-browser.extension-validation.test.ts",
+    "unit": "tsx --test --test-concurrency=1 test/agent-browser.upstream-version.test.ts test/doctor.test.ts test/agent-browser.managed-session-policy-lock.test.ts test/agent-browser.prompt-policy.test.ts && tsx --test --test-name-pattern='process start identity discovery' test/agent-browser.process.test.ts && tsx --test --test-name-pattern='compact essential browser prompt|custom-message turn without a prompt' test/agent-browser.extension-validation.test.ts",
     "test": "npm run unit",
     "build": "node ./scripts/build.mjs",
     "declarations": "npm run build",
