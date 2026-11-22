@@ -53,8 +53,8 @@
     "smoke:installed": "node ./test/installed/smoke.mjs"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.0.4 <1.2.0",
-    "@earendil-works/pi-tui": ">=1.0.4 <1.2.0"
+    "@earendil-works/pi-coding-agent": ">=0.84.0",
+    "@earendil-works/pi-tui": ">=0.84.0"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.1.0",

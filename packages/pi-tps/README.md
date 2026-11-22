@@ -32,8 +32,8 @@ provider's reported usage.
 pi install npm:@ohgodtamit/pi-tps@1.0.0
 ```
 
-Requires Node.js 22.22.2 or newer and Pi `>=1.0.4 <1.2.0`. Installed smoke coverage targets
-Pi 1.0.4 and 1.1.0.
+Requires Node.js 22.22.2 or newer and Pi 0.84.0 or newer, with no peer dependency upper bound.
+Installed smoke coverage targets Pi 0.84.0, 1.0.4, and 1.1.0; later versions are allowed but not tested.
 
 ## Usage
 
@@ -69,6 +69,7 @@ Config file: `~/.pi/agent/pi-tps.json` (unchanged from upstream).
 npm run typecheck --workspace @ohgodtamit/pi-tps
 npm run unit --workspace @ohgodtamit/pi-tps
 npm run pack:inspect --workspace @ohgodtamit/pi-tps
+PI_TPS_CLI_VERSION=0.84.0 npm run smoke:installed --workspace @ohgodtamit/pi-tps
 PI_TPS_CLI_VERSION=1.0.4 npm run smoke:installed --workspace @ohgodtamit/pi-tps
 PI_TPS_CLI_VERSION=1.1.0 npm run smoke:installed --workspace @ohgodtamit/pi-tps
 ```
@@ -78,10 +79,10 @@ No provider credentials are required; it exercises configuration without a model
 
 ## Release
 
-Releases use the root [Changesets workflow](../../RELEASING.md). For the currently prepared
-`1.0.0` release, the version, changelog, and lockfile have already been generated. Commit the
-prepared changes, then run `npm run release:plan` (confirm only `@ohgodtamit/pi-tps@1.0.0`
-with tag `latest`) and `npm run release:publish` from the repository root.
+Releases use the root [Changesets workflow](../../RELEASING.md). Add a changeset, run
+`npm run release:version`, and commit the generated manifest, changelog, and lockfile changes.
+Then run `npm run release:plan` (confirm only the intended `@ohgodtamit/pi-tps` version with
+tag `latest`) and `npm run release:publish` from the repository root.
 
 ## License
 
