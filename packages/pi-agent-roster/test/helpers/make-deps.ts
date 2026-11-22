@@ -53,7 +53,7 @@ export function createToolDeps(overrides: Partial<AgentToolFixture> = {}): Agent
   return {
     manager: {
       spawn: vi.fn().mockReturnValue("agent-1"),
-      spawnAndWait: vi.fn().mockResolvedValue(createTestSubagent()),
+      spawnForeground: vi.fn(() => createTestSubagent()),
       resume: vi.fn().mockResolvedValue(createTestSubagent()),
       getRecord: vi.fn().mockReturnValue(createTestSubagent()),
     },

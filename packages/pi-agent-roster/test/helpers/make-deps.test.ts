@@ -13,9 +13,9 @@ describe("createToolDeps", () => {
       ).toBe("agent-1");
     });
 
-    it("spawnAndWait resolves to a completed record", async () => {
+    it("spawnForeground returns a completed record", () => {
       const { manager } = createToolDeps();
-      const record = await manager.spawnAndWait(STUB_SNAPSHOT, "general-purpose", "prompt", {
+      const record = manager.spawnForeground(STUB_SNAPSHOT, "general-purpose", "prompt", {
         description: "test",
       });
       expect(record.status).toBe("completed");
@@ -88,7 +88,7 @@ describe("createToolDeps", () => {
     it("manager satisfies ForegroundManagerDeps structurally", () => {
       const { manager } = createToolDeps();
       const fgManager: ForegroundManagerDeps = manager;
-      expect(fgManager.spawnAndWait).toBeTypeOf("function");
+      expect(fgManager.spawnForeground).toBeTypeOf("function");
     });
   });
 });

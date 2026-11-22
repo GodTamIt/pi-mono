@@ -6,15 +6,20 @@ import { type AgentDetails, describeActivity, formatMs } from "../ui/display.ts"
 import { SPINNER } from "../ui/glyphs.ts";
 import { buildDetails, formatLifetimeTokens, getStatusNote, textResult } from "./helpers.ts";
 import type { ResolvedSpawnConfig } from "./spawn-config.ts";
+import {
+  settledOrAborted,
+  type UserMessageContext,
+  untilSettledOrUserMessage,
+} from "./yield-to-user.ts";
 
 /** Narrow manager interface for the foreground runner. */
 export interface ForegroundManagerDeps {
-  spawnAndWait(
+  spawnForeground(
     baseline: ChildRuntimeBaseline,
     type: string,
     task: string,
     opts: Omit<AgentSpawnConfig, "isBackground">,
-  ): Promise<Subagent>;
+  ): Subagent;
 }
 
 /** All values the foreground runner needs beyond the resolved config. */
@@ -27,12 +32,17 @@ export interface ForegroundParams {
 /**
  * Run an agent synchronously in the foreground, streaming spinner updates.
  * Owns: spinner interval, streaming onUpdate callbacks, cleanup, and result formatting.
+ *
+ * When the user queues a message while the child runs, the child is handed to
+ * the background and the call returns at once: Pi delivers that message only
+ * after this tool returns, and the child's completion is announced later.
  */
 export async function runForeground(
   manager: ForegroundManagerDeps,
   params: ForegroundParams,
   signal: AbortSignal | undefined,
   onUpdate: ((update: AgentToolResult<AgentDetails>) => void) | undefined,
+  ctx?: UserMessageContext | undefined,
 ) {
   const { identity, execution, presentation } = params.config;
   let spinnerFrame = 0;
@@ -83,7 +93,7 @@ export async function runForeground(
 
   let record: Subagent;
   try {
-    record = await manager.spawnAndWait(params.baseline, identity.subagentType, execution.task, {
+    record = manager.spawnForeground(params.baseline, identity.subagentType, execution.task, {
       description: execution.description,
       model: execution.model,
       maxTurns: execution.effectiveMaxTurns,
@@ -103,7 +113,20 @@ export async function runForeground(
     return textResult(err instanceof Error ? err.message : String(err));
   }
 
+  // The parent signal reaches the child directly, so it is not raced here: an
+  // interrupt aborts the child and the run promise settles on its own.
+  const run = record.promise ?? Promise.resolve();
+  const yielded = await untilSettledOrUserMessage(
+    (waitSignal) => settledOrAborted(run, waitSignal),
+    undefined,
+    ctx,
+  );
   clearInterval(spinnerInterval);
+
+  if (yielded && record.moveToBackground()) {
+    return backgroundHandoffResult(record, params);
+  }
+  await run;
 
   // Foreground-return delivery edge: the result is handed back in this tool
   // result, so the outcome is collected. Mark it consumed.
@@ -127,5 +150,24 @@ export async function runForeground(
     `${fallbackNote}Agent completed in ${formatMs(durationMs)} (${statsParts.join(", ")})${getStatusNote(record.status)}.\n\n` +
       (record.result?.trim() ?? "No output."),
     details,
+  );
+}
+
+/** The tool result for a child handed to the background mid-run. */
+function backgroundHandoffResult(record: Subagent, params: ForegroundParams) {
+  const { identity, execution, presentation } = params.config;
+  return textResult(
+    `Agent moved to background because the user sent a message.\n` +
+      `Agent ID: ${record.id}\n` +
+      `Type: ${identity.displayName}\n` +
+      `Description: ${execution.description}\n` +
+      (record.outputFile ? `Output file: ${record.outputFile}\n` : "") +
+      `\nThe agent is still running. Respond to the user now; you will be notified ` +
+      `automatically when this agent completes.\n` +
+      `Use get_subagent_result to retrieve full results, or steer_subagent to send it messages.\n` +
+      `Do not duplicate this agent's work.`,
+    buildDetails({ ...presentation.detailBase, isBackground: true }, record, {
+      agentId: record.id,
+    }),
   );
 }

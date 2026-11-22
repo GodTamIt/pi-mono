@@ -574,9 +574,9 @@ describe("AgentTool — background execution", () => {
 describe("AgentTool — foreground execution", () => {
   it("returns completion message with stats", async () => {
     const deps = createToolDeps();
-    deps.manager.spawnAndWait = vi
-      .fn()
-      .mockResolvedValue(createTestSubagent({ result: "Task complete.", toolUses: 5 }));
+    deps.manager.spawnForeground = vi.fn(() =>
+      createTestSubagent({ result: "Task complete.", toolUses: 5 }),
+    );
     const result = await execute(deps, {
       task: "do task",
       description: "fg task",
@@ -589,9 +589,9 @@ describe("AgentTool — foreground execution", () => {
 
   it("returns error message when agent fails", async () => {
     const deps = createToolDeps();
-    deps.manager.spawnAndWait = vi
-      .fn()
-      .mockResolvedValue(createTestSubagent({ status: "error", error: "Out of context" }));
+    deps.manager.spawnForeground = vi.fn(() =>
+      createTestSubagent({ status: "error", error: "Out of context" }),
+    );
     const result = await execute(deps, {
       task: "do task",
       description: "fg task",
@@ -601,9 +601,11 @@ describe("AgentTool — foreground execution", () => {
     expect(result.content[0]?.text).toContain("Out of context");
   });
 
-  it("returns error when spawnAndWait throws", async () => {
+  it("returns error when spawnForeground throws", async () => {
     const deps = createToolDeps();
-    deps.manager.spawnAndWait = vi.fn().mockRejectedValue(new Error("spawn failure"));
+    deps.manager.spawnForeground = vi.fn(() => {
+      throw new Error("spawn failure");
+    });
     const result = await execute(deps, {
       task: "do task",
       description: "fg task",

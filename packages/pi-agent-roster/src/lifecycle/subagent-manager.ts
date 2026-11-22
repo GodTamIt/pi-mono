@@ -294,6 +294,22 @@ export class SubagentManager {
   }
 
   /**
+   * Spawn a foreground agent and return its started record without waiting.
+   * Foreground agents bypass the concurrency queue; await `record.promise`.
+   */
+  spawnForeground(
+    baseline: ChildRuntimeBaseline,
+    type: SubagentType,
+    task: string,
+    options: Omit<AgentSpawnConfig, "isBackground">,
+  ): Subagent {
+    const id = this.spawn(baseline, type, task, { ...options, isBackground: false });
+    const record = this.agents.get(id);
+    if (!record) throw new Error(`Spawned subagent ${id} was not registered`);
+    return record;
+  }
+
+  /**
    * Spawn an agent and wait for completion (foreground use).
    * Foreground agents bypass the concurrency queue.
    */
@@ -303,9 +319,7 @@ export class SubagentManager {
     task: string,
     options: Omit<AgentSpawnConfig, "isBackground">,
   ): Promise<Subagent> {
-    const id = this.spawn(baseline, type, task, { ...options, isBackground: false });
-    const record = this.agents.get(id);
-    if (!record) throw new Error(`Spawned subagent ${id} was not registered`);
+    const record = this.spawnForeground(baseline, type, task, options);
     await record.promise;
     return record;
   }

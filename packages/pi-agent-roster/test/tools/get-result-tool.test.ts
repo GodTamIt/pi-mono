@@ -4,9 +4,9 @@ import {
   GetResultTool,
   type GetResultToolContext,
   type GetResultToolManager,
-  PENDING_MESSAGE_POLL_MS,
   WAIT_YIELDED_NOTE,
 } from "../../src/tools/get-result-tool.ts";
+import { PENDING_MESSAGE_POLL_MS } from "../../src/tools/yield-to-user.ts";
 import type { Subagent } from "../../src/types.ts";
 import { createTestSubagent, makeStubRuntime } from "../helpers/make-subagent.ts";
 import {

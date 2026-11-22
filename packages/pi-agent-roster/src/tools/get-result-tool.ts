@@ -5,14 +5,10 @@ import type { Subagent } from "../types.ts";
 import { formatDuration, getDisplayName } from "../ui/display.ts";
 import { type AgentReport, formatAgentReport } from "./get-result-report.ts";
 import { formatLifetimeTokens, textResult } from "./helpers.ts";
-
-/** How often a wait re-checks for user messages queued behind it. */
-export const PENDING_MESSAGE_POLL_MS = 250;
+import { type UserMessageContext, untilSettledOrUserMessage } from "./yield-to-user.ts";
 
 /** The slice of Pi's ExtensionContext a wait consults; absent in non-session callers. */
-export interface GetResultToolContext {
-  hasPendingMessages?(): boolean;
-}
+export type GetResultToolContext = UserMessageContext;
 
 export const WAIT_YIELDED_NOTE =
   "Stopped waiting because the user sent a message. The agent is still running and you will be " +
@@ -55,7 +51,11 @@ export class GetResultTool {
     // hold the user's message until the child finished.
     let yielded = false;
     if (params.wait) {
-      yielded = await waitYieldingToUser(record, signal, ctx);
+      yielded = await untilSettledOrUserMessage(
+        (waitSignal) => record.waitUntilSettled(waitSignal),
+        signal,
+        ctx,
+      );
     }
 
     // Pull-delivery edge: the parent is collecting the settled outcome here, so
@@ -134,35 +134,4 @@ export class GetResultTool {
       ) => this.execute(toolCallId, params, signal, onUpdate, ctx),
     });
   }
-}
-
-/** Whether the parent has user messages queued; false when the context is unavailable or stale. */
-function hasPendingMessages(ctx: GetResultToolContext | undefined): boolean {
-  try {
-    return ctx?.hasPendingMessages?.() ?? false;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Wait for the record to settle, the parent to interrupt, or a user message to
- * queue behind this call. Returns true when the wait yielded to a user message.
- */
-async function waitYieldingToUser(
-  record: Pick<Subagent, "waitUntilSettled">,
-  signal: AbortSignal,
-  ctx: GetResultToolContext | undefined,
-): Promise<boolean> {
-  if (hasPendingMessages(ctx)) return true;
-  const yieldToUser = new AbortController();
-  const timer = setInterval(() => {
-    if (hasPendingMessages(ctx)) yieldToUser.abort();
-  }, PENDING_MESSAGE_POLL_MS);
-  try {
-    await record.waitUntilSettled(AbortSignal.any([signal, yieldToUser.signal]));
-  } finally {
-    clearInterval(timer);
-  }
-  return yieldToUser.signal.aborted && !signal.aborted;
 }

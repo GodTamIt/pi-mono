@@ -1202,3 +1202,98 @@ describe("SubagentManager — registerWorkspaceProvider", () => {
     expect(manager.workspaceProvider).toBe(second);
   });
 });
+
+describe("SubagentManager — foreground background handoff", () => {
+  let manager: SubagentManager;
+
+  afterEach(async () => {
+    await manager.dispose();
+  });
+
+  /** A foreground child whose turn loop stays open until `finish` is called. */
+  function arrangeGatedForeground(observer?: Partial<SubagentManagerObserver>) {
+    const { factory, stub } = createSessionFactory();
+    const { promise: gate, resolve: finish } = Promise.withResolvers<void>();
+    // Like the real turn loop, an abort of the child's own signal ends the run.
+    stub.runTurnLoop.mockImplementation(async (_task, opts) => {
+      const aborted = new Promise<void>((resolve) =>
+        opts.signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      await Promise.race([gate, aborted]);
+      return {
+        responseText: opts.signal?.aborted ? "" : "handoff done",
+        aborted: false,
+        steered: false,
+      };
+    });
+    ({ manager } = createManager({
+      createSubagentSession: factory,
+      ...(observer ? { observer } : {}),
+    }));
+    const parent = new AbortController();
+    const record = manager.spawnForeground(STUB_SNAPSHOT, "general-purpose", "handoff", {
+      description: "handoff",
+      signal: parent.signal,
+    });
+    return { record, parent, finish, stub };
+  }
+
+  it("spawnForeground starts the child immediately and returns its live record", () => {
+    const { record, finish } = arrangeGatedForeground();
+    expect(record.status).toBe("running");
+    expect(record.execution.isBackground).toBe(false);
+    expect(record.promise).toBeDefined();
+    finish();
+  });
+
+  it("follows the parent signal until it is moved to the background", async () => {
+    const { record, parent } = arrangeGatedForeground();
+    parent.abort();
+    await record.promise;
+    expect(record.status).toBe("stopped");
+  });
+
+  it("stops following the parent signal after the handoff", async () => {
+    const { record, parent, finish } = arrangeGatedForeground();
+    await vi.waitFor(() => expect(record.isSessionReady()).toBe(true));
+
+    expect(record.moveToBackground()).toBe(true);
+    parent.abort();
+    expect(record.status).toBe("running");
+
+    finish();
+    await record.promise;
+    expect(record.status).toBe("completed");
+    expect(record.result).toBe("handoff done");
+  });
+
+  it("announces the handed-off child's completion like a background child", async () => {
+    const completed: Subagent[] = [];
+    const { record, finish } = arrangeGatedForeground({
+      onSubagentCompleted: (agent) => completed.push(agent),
+    });
+    expect(record.moveToBackground()).toBe(true);
+    finish();
+    await record.promise;
+    expect(completed).toEqual([record]);
+  });
+
+  it("joins the background tree and rejects a second or late handoff", async () => {
+    const { record, finish } = arrangeGatedForeground();
+    expect(record.moveToBackground()).toBe(true);
+    expect(record.invocation?.runInBackground).toBe(true);
+    expect(record.moveToBackground()).toBe(false);
+    finish();
+    await record.promise;
+    expect(record.moveToBackground()).toBe(false);
+  });
+
+  it("stays abortable through abortAll after the handoff", async () => {
+    const { record } = arrangeGatedForeground();
+    await vi.waitFor(() => expect(record.isSessionReady()).toBe(true));
+    record.moveToBackground();
+    expect(manager.abortAll()).toBe(1);
+    await record.promise;
+    expect(record.status).toBe("stopped");
+  });
+});

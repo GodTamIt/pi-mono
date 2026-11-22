@@ -22,6 +22,12 @@ export class RunListeners {
     this.detach = () => signal.removeEventListener("abort", listener);
   }
 
+  /** Stop following the parent signal while keeping the observer. Idempotent. */
+  detachSignal(): void {
+    this.detach?.();
+    this.detach = undefined;
+  }
+
   /** Store the record-observer unsubscribe handle. */
   attachObserver(unsub: () => void): void {
     this.unsub = unsub;

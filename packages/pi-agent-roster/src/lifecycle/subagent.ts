@@ -414,6 +414,20 @@ export class Subagent {
     this._promise = this.guardedRun();
   }
 
+  /**
+   * Hand a running foreground child to the background. It stops following the
+   * parent run signal, joins the background tree, and announces its completion
+   * like any background child. Returns false when the child is no longer active
+   * or already runs in the background.
+   */
+  moveToBackground(): boolean {
+    if (!this.isActive() || this.execution.isBackground) return false;
+    this.execution.isBackground = true;
+    this.invocation = { ...this.invocation, runInBackground: true };
+    this.listeners.detachSignal();
+    return true;
+  }
+
   /** Attach the manager-owned queue settlement promise before admission. */
   setQueuedPromise(promise: Promise<void>): void {
     this._promise = promise;

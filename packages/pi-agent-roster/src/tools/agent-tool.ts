@@ -40,12 +40,12 @@ export interface AgentToolManager {
     task: string,
     opts: AgentSpawnConfig,
   ) => string;
-  spawnAndWait: (
+  spawnForeground: (
     baseline: ChildRuntimeBaseline,
     type: string,
     task: string,
     opts: Omit<AgentSpawnConfig, "isBackground">,
-  ) => Promise<Subagent>;
+  ) => Subagent;
   resume: (
     id: string,
     task: string,
@@ -225,7 +225,7 @@ export class AgentTool {
     }
 
     // ---- Foreground execution — stream progress via onUpdate ----
-    return runForeground(this.manager, { config, baseline, parentSession }, signal, onUpdate);
+    return runForeground(this.manager, { config, baseline, parentSession }, signal, onUpdate, ctx);
   }
 
   toToolDefinition() {

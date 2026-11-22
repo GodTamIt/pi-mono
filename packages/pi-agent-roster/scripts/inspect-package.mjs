@@ -94,6 +94,7 @@ const sourceFiles = new Set([
   "src/tools/result-renderer.ts",
   "src/tools/spawn-config.ts",
   "src/tools/steer-tool.ts",
+  "src/tools/yield-to-user.ts",
   "src/types.ts",
   "src/ui/agent-widget.ts",
   "src/ui/display.ts",

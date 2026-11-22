@@ -50,6 +50,7 @@ const sentinels = {
   prompt: "PARENT_SYSTEM_d82f18",
   message: "PARENT_MESSAGE_13ea62",
   backgroundMessage: "PARENT_BACKGROUND_MESSAGE_a8e093",
+  handoffMessage: "PARENT_HANDOFF_MESSAGE_c41d7e",
   thinking: "PARENT_THINKING_62cd41",
   summary: "PARENT_SUMMARY_55af09",
   event: "PARENT_EVENT_713ceb",
@@ -62,7 +63,17 @@ const tasks = {
   background: "SERVICE_BACKGROUND_TASK_4d81 wait for steering",
   queued: "SERVICE_QUEUED_TASK_f388 report queued",
   resume: "RESUME_TASK_01c7 use only your history and this request",
+  handoff: "HANDOFF_TASK_7e2b keep working until released",
 };
+const handoffSteering = "USER_STEERING_b93f answer me while the child keeps working";
+let releaseHandoffChild;
+const handoffChildGate = new Promise((resolve) => {
+  releaseHandoffChild = resolve;
+});
+let resolveHandoffChildRequest;
+const handoffChildObserved = new Promise((resolve) => {
+  resolveHandoffChildRequest = resolve;
+});
 const steering = "CHILD_STEERING_70b2 now finish with the marker";
 const workspaceMarker = "CHILD_WORKSPACE_f24a3d";
 const requests = [];
@@ -107,6 +118,13 @@ function responseFor(context) {
 
   for (const invocation of [
     {
+      sentinel: sentinels.handoffMessage,
+      task: tasks.handoff,
+      background: false,
+      toolCallId: "parent-handoff-tool-call",
+      reply: "parent answered the user while the child kept working",
+    },
+    {
       sentinel: sentinels.backgroundMessage,
       task: tasks.backgroundTool,
       background: true,
@@ -144,8 +162,16 @@ function responseFor(context) {
       );
     }
     return fauxAssistantMessage(
-      invocation.background ? "parent launched background child" : "parent received child result",
+      invocation.reply ??
+        (invocation.background
+          ? "parent launched background child"
+          : "parent received child result"),
     );
+  }
+
+  if (text.includes(tasks.handoff)) {
+    resolveHandoffChildRequest();
+    return handoffChildGate.then(() => fauxAssistantMessage("handoff child complete"));
   }
 
   if (text.includes(tasks.resume)) return fauxAssistantMessage("resumed from child history only");
@@ -183,7 +209,7 @@ const faux = fauxProvider({
   tokensPerSecond: 200,
   tokenSize: { min: 8, max: 8 },
 });
-faux.setResponses(Array.from({ length: 20 }, () => responseFor));
+faux.setResponses(Array.from({ length: 40 }, () => responseFor));
 
 const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
 modelRuntime.registerNativeProvider(faux.provider);
@@ -385,6 +411,62 @@ try {
     resumed?.result.includes("resumed from child history only"),
     "Resume did not use the child session",
   );
+
+  // A foreground call yields to a queued user message (RPC `steer` enqueues it
+  // through session.steer): the child moves to the background, the parent
+  // answers the user, and the child's completion arrives as a notification.
+  // Earlier background completions may still be driving a notification turn.
+  await session.waitForIdle();
+  const handoffPrompt = session.prompt(`${sentinels.handoffMessage}: run the child in front`);
+  await handoffChildObserved;
+  const handoffRecord = await waitFor(
+    () =>
+      service
+        .listAgents()
+        .find((record) => record.task === tasks.handoff && record.status === "running"),
+    "foreground handoff child",
+  );
+  await session.steer(handoffSteering);
+  // Without the handoff the call would block until the child is released, which never happens.
+  const handoffOutcome = await Promise.race([
+    handoffPrompt.then(() => "returned"),
+    sleep(10_000).then(() => "blocked"),
+  ]);
+  assert(handoffOutcome === "returned", "Foreground call kept blocking after the user steered");
+  const handoffToolResult = session.messages.find(
+    (message) => message.role === "toolResult" && message.toolCallId === "parent-handoff-tool-call",
+  );
+  const handoffResultText = handoffToolResult ? textOf(handoffToolResult) : "";
+  assert(
+    handoffResultText.includes("Agent moved to background because the user sent a message.") &&
+      handoffResultText.includes(`Agent ID: ${handoffRecord.id}`),
+    `Foreground call did not yield to the queued user message: ${handoffResultText}`,
+  );
+  assert(
+    handoffToolResult.details?.isBackground === true,
+    "Handoff tool result details were not marked background",
+  );
+  const answeredRequest = requests.find((context) => {
+    const text = contextText(context);
+    return text.includes(handoffSteering) && text.includes("Agent moved to background");
+  });
+  assert(answeredRequest, "Parent never saw the user's message after the handoff");
+  assert(
+    service.inspect(handoffRecord.id)?.status === "running",
+    "Handed-off child stopped when the parent run ended",
+  );
+  const announced = () =>
+    requests.some((context) =>
+      contextText(context).includes(`get_subagent_result("${handoffRecord.id}")`),
+    );
+  assert(!announced(), "Completion was announced before the child finished");
+  releaseHandoffChild();
+  await waitFor(
+    () => service.inspect(handoffRecord.id)?.status === "completed",
+    "handed-off child completion",
+  );
+  await waitFor(announced, "completion notification for the handed-off child");
+  await session.waitForIdle();
 
   const records = service.listAgents();
   const internalManager = service.manager;

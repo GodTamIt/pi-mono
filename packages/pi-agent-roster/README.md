@@ -197,7 +197,7 @@ Use `/agent` for the interactive profile picker, `/agent <name>` for direct sele
 
 The `subagent` tool runs a child as a Pi `AgentSession` in the same process.
 
-- **Foreground** calls start immediately, bypass the background queue, stream an inline status row, and return the final text.
+- **Foreground** calls start immediately, bypass the background queue, stream an inline status row, and return the final text. If you queue a message while a foreground child runs, the child moves to the background instead of holding your message: the call returns at once with the agent ID, the child keeps running without following the parent's interrupt signal, and its completion arrives as a task notification. Foreground resumes still block until they finish.
 - **Background** calls return an ID immediately. A FIFO limiter admits four by default; excess work remains visibly queued.
 - **Steering** reaches a running child after its current tool execution. Messages sent before session creation are buffered.
 - **Completion** of a background child sends the parent a task notification that starts a new turn when the parent is idle, so the parent can end its turn instead of blocking while you keep talking to it. The tool guidance steers the model toward this pattern.
