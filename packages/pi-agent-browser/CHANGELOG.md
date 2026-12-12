@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+### Patch Changes
+
+- 485ae4e: Guide agents to browse headlessly by default and open a visible browser only on request or as a last resort for persistent issues, without changing session behavior.
+
 ## 0.1.3
 
 ### Patch Changes
