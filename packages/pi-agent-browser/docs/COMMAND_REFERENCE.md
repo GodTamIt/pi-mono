@@ -248,7 +248,12 @@ Keep routine browser work simple: open a page, inspect it with `snapshot -i`, in
 
 ### Headed demo, WebGPU, and local-page checks
 
-Use upstream's global `--headed` flag on the first launch when the user needs to watch the browser. Because headed/headless state belongs to the browser launch, use `sessionMode: "fresh"` when a managed session may already exist or when changing from a previous headless run.
+Keep routine local browsing headless. For visual checks, use screenshots or recordings; headless
+Chromium does not need a virtual display to capture them. Use an isolated virtual display, when
+available, only for headful-only workflows that don't need a real desktop window.
+
+Open a visible window when the user asks, or as a last resort when a headed launch may help diagnose
+or resolve a persistent browser problem. Use `--headed` with `sessionMode: "fresh"` to switch modes.
 
 ```json
 { "args": ["--headed", "open", "https://example.com"], "sessionMode": "fresh" }

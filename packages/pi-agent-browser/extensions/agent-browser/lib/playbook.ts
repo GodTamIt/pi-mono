@@ -12,7 +12,7 @@ export function buildInstalledDocsGuideline(paths: {
   commandReferencePath: string;
   toolContractPath: string;
 }): string {
-  return `For detailed agent_browser docs, read targeted sections: ${paths.readmePath} (setup), ${paths.commandReferencePath} (commands), ${paths.toolContractPath} (result/details). Do not load the full command reference unless needed.`;
+  return `Read targeted sections as needed: ${paths.readmePath} (setup), ${paths.commandReferencePath} (commands), ${paths.toolContractPath} (result/details).`;
 }
 
 export const QUICK_START_GUIDELINES = [
@@ -98,7 +98,8 @@ export const WRAPPER_TAB_RECOVERY_BEHAVIOR = [
 export const RUNTIME_PROMPT_GUIDELINES = [
   "Use exactly one agent_browser input mode per call: script, args, semanticAction, job, qa, sourceLookup/networkSourceLookup, or electron; never pass --json.",
   "With agent_browser, use open → snapshot -i → current @refs, then re-snapshot after navigation or DOM changes.",
-  "Use agent_browser sessionMode=fresh whenever new launch-scoped flags, profiles, executables, or providers must take effect.",
+  "Use sessionMode=fresh for new launch-scoped flags, profiles, executables, or providers.",
+  "Default to headless locally. For visuals, use screenshots or recordings; headless Chromium needs no display. Use an isolated virtual display if available for headful-only work needing no desktop window. Open a visible window with --headed and sessionMode=fresh on request or as a last resort to diagnose or fix a persistent browser issue.",
   "For agent_browser requested artifacts, preserve exact paths and verify details.artifactVerification/artifacts; when details.nextActions exists, use those exact payloads.",
 ] as const;
 

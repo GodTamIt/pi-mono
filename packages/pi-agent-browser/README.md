@@ -32,6 +32,8 @@ pi-agent-browser-doctor
 
 Use one input mode per call. The common flow is `open` → `snapshot -i` → interact with current `@refs` → re-snapshot after page changes. Use `sessionMode: "fresh"` for new launch-scoped flags. Preserve exact requested artifact paths, verify `details.artifactVerification`, and follow exact `details.nextActions` payloads when present.
 
+See [when to switch from headless to headed](docs/COMMAND_REFERENCE.md#headed-demo-webgpu-and-local-page-checks).
+
 Configuration is stored under `.pi/config/pi-agent-browser/config.json` or `~/.pi/config/pi-agent-browser/config.json`. Run `pi-agent-browser-config --help` for setup commands.
 
 ## Reference

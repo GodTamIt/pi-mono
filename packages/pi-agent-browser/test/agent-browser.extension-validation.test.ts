@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -64,12 +64,24 @@ test("agentBrowserExtension injects a compact essential browser prompt", () => {
   const harness = createExtensionHarness({ cwd: process.cwd(), prompt: "Inspect a page." });
   const guidelines = harness.tool.promptGuidelines;
   const text = guidelines.join("\n");
-  assert.equal(guidelines.length, 6);
-  assert.ok(text.length < 1_250, `prompt guidance was ${text.length} characters`);
+  const packagePath = fileURLToPath(new URL("../", import.meta.url));
+  const promptLength = text.replaceAll(packagePath, "").length;
+  assert.equal(guidelines.length, 7);
+  assert.ok(promptLength < 1_100, `prompt guidance was ${promptLength} characters`);
   assert.match(text, /agent_browser over direct agent-browser bash/);
   assert.match(text, /exactly one agent_browser input mode/);
   assert.match(text, /open → snapshot -i → current @refs/);
-  assert.match(text, /sessionMode=fresh/);
+  assert.match(text, /Default to headless locally/);
+  assert.match(text, /screenshots or recordings; headless Chromium needs no display/);
+  assert.match(
+    text,
+    /isolated virtual display if available for headful-only work needing no desktop window/,
+  );
+  assert.match(
+    text,
+    /visible window with --headed and sessionMode=fresh on request or as a last resort/,
+  );
+  assert.match(text, /diagnose or fix a persistent browser issue/);
   assert.match(text, /exact paths/);
   assert.match(text, /details\.nextActions/);
   assert.match(text, /COMMAND_REFERENCE\.md/);
