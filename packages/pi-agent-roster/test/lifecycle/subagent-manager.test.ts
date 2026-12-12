@@ -5,9 +5,10 @@ import {
   SubagentManager,
   type SubagentManagerObserver,
 } from "../../src/lifecycle/subagent-manager.ts";
-import type { SubagentSession } from "../../src/lifecycle/subagent-session.ts";
+import { SubagentSession, type TurnMessage } from "../../src/lifecycle/subagent-session.ts";
 import type { WorkspaceProvider } from "../../src/lifecycle/workspace.ts";
 import { NotificationManager } from "../../src/observation/notification.ts";
+import { SubagentEventsObserver } from "../../src/observation/subagent-events-observer.ts";
 import type { RunConfig } from "../../src/runtime.ts";
 import type { Subagent } from "../../src/types.ts";
 import { createBlockingFactory, createSessionFactory } from "../helpers/manager-stubs.ts";
@@ -15,9 +16,11 @@ import {
   createMockSession,
   createSubagentSessionStub,
   emitResumeUsageAndCompaction,
+  toAgentSession,
   toSubagentSession,
 } from "../helpers/mock-session.ts";
 import { STUB_SNAPSHOT } from "../helpers/stub-ctx.ts";
+import { createChildLifecycleMock } from "../helpers/subagent-session-io.ts";
 
 /** Default max concurrent background agents (matches production default). */
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -68,6 +71,9 @@ function createManager(overrides?: {
         onSubagentCreated: overrides.observer.onSubagentCreated ?? (() => {}),
         ...(overrides.observer.onSubagentSessionCreated
           ? { onSubagentSessionCreated: overrides.observer.onSubagentSessionCreated }
+          : {}),
+        ...(overrides.observer.onSubagentChanged
+          ? { onSubagentChanged: overrides.observer.onSubagentChanged }
           : {}),
       }
     : undefined;
@@ -748,6 +754,42 @@ describe("SubagentManager — dependency injection via options bag", () => {
     expect(onSubagentResumed).not.toHaveBeenCalled();
   });
 
+  it("fires onSubagentChanged when a nested foreground run finishes or resumes", async () => {
+    const onSubagentChanged = vi.fn();
+    const { factory, stub } = createSessionFactory();
+    stub.resumeTurnLoop.mockResolvedValue("second");
+    ({ manager } = createManager({
+      createSubagentSession: factory,
+      observer: { onSubagentChanged },
+    }));
+
+    const record = await manager.spawnAndWait(STUB_SNAPSHOT, "general-purpose", "test", {
+      description: "nested foreground",
+      lineage: { ownerId: "owner-1", depth: 2, remainingDepth: 0 },
+    });
+    expect(onSubagentChanged).toHaveBeenCalledExactlyOnceWith(record);
+    expect(record.status).toBe("completed");
+
+    await manager.resume(record.id, "continue");
+    expect(onSubagentChanged).toHaveBeenCalledTimes(2);
+    expect(onSubagentChanged).toHaveBeenLastCalledWith(record);
+  });
+
+  it("does not fire onSubagentChanged for a top-level foreground run", async () => {
+    const onSubagentChanged = vi.fn();
+    const { factory, stub } = createSessionFactory();
+    stub.resumeTurnLoop.mockResolvedValue("second");
+    ({ manager } = createManager({
+      createSubagentSession: factory,
+      observer: { onSubagentChanged },
+    }));
+
+    const record = await spawnFg(manager);
+    await manager.resume(record.id, "continue");
+
+    expect(onSubagentChanged).not.toHaveBeenCalled();
+  });
+
   it("uses the current resume mode for lifecycle notifications", async () => {
     const onSubagentStarted = vi.fn();
     const onSubagentSessionCreated = vi.fn();
@@ -1295,5 +1337,439 @@ describe("SubagentManager — foreground background handoff", () => {
     expect(manager.abortAll()).toBe(1);
     await record.promise;
     expect(record.status).toBe("stopped");
+  });
+});
+
+describe("SubagentManager — nested background children", () => {
+  let manager: SubagentManager;
+
+  afterEach(async () => {
+    await manager.dispose();
+  });
+
+  /**
+   * A real SubagentSession over a mock AgentSession, so the child's run goes
+   * through the production TurnRun segments. Every prompt answers `reply`; a
+   * triggering delivery answers `${reply} after delivery`.
+   */
+  function createScriptedSession(reply: string) {
+    const session = {
+      ...createMockSession(),
+      prompt: vi.fn(async (_text: string): Promise<void> => {
+        answer(reply);
+      }),
+      sendCustomMessage: vi.fn(
+        async (_message: TurnMessage, options?: { triggerTurn?: boolean }): Promise<void> => {
+          if (options?.triggerTurn) answer(`${reply} after delivery`);
+        },
+      ),
+      abort: vi.fn(async (): Promise<void> => {}),
+    };
+    function answer(text: string): void {
+      session.messages.push({ role: "assistant", content: [{ type: "text", text }] });
+    }
+    const subagentSession = new SubagentSession(toAgentSession(session), {
+      outputFile: undefined,
+      sessionId: `${reply}-session`,
+      sessionDir: "/sessions",
+      agentName: reply,
+      agentMaxTurns: undefined,
+      agentGraceTurns: undefined,
+      lifecycle: createChildLifecycleMock(),
+    });
+    return { session, subagentSession, answer };
+  }
+
+  type ScriptedSession = ReturnType<typeof createScriptedSession>;
+
+  /** Hold a session's prompt open until released; an abort releases it like the real loop. */
+  function holdPrompt(scripted: ScriptedSession, reply: string, { honourAbort = true } = {}) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    scripted.session.prompt.mockImplementation(async () => {
+      await promise;
+      scripted.answer(reply);
+    });
+    if (honourAbort) scripted.session.abort.mockImplementation(async () => resolve());
+    return resolve;
+  }
+
+  /** A manager whose sessions are looked up by the spawned agent type. */
+  function createNestedManager(
+    sessions: Record<string, ScriptedSession>,
+    options: { maxConcurrent?: number; observer?: Partial<SubagentManagerObserver> } = {},
+  ) {
+    const factory: SessionFactory = vi.fn(
+      async (params: CreateSubagentSessionParams) =>
+        expectDefined(sessions[params.type], `session for ${params.type}`).subagentSession,
+    );
+    ({ manager } = createManager({
+      createSubagentSession: factory,
+      getMaxConcurrent: () => options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
+      ...(options.observer ? { observer: options.observer } : {}),
+    }));
+  }
+
+  function spawnNested(ownerId: string, type: string): string {
+    return manager.spawn(STUB_SNAPSHOT, type, `${type} task`, {
+      description: type,
+      isBackground: true,
+      lineage: { ownerId, depth: 2, remainingDepth: 0 },
+    });
+  }
+
+  /**
+   * Spawn a background "child" whose first prompt spawns the given background
+   * grandchildren. Returns the child record and, once the prompt ran, their IDs.
+   */
+  function spawnChildWithGrandchildren(child: ScriptedSession, grandchildTypes: string[]) {
+    const grandchildIds: string[] = [];
+    let childId = "";
+    child.session.prompt.mockImplementationOnce(async () => {
+      for (const type of grandchildTypes) grandchildIds.push(spawnNested(childId, type));
+      child.answer("child");
+    });
+    // spawnBg uses the general-purpose type, which keys the child's session.
+    childId = spawnBg(manager, "child task", "child");
+    return { record: getRecord(manager, childId), grandchildIds };
+  }
+
+  it("keeps the child running until its grandchild settles, then delivers the result", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild findings");
+    const releaseGrandchild = holdPrompt(grandchild, "grandchild findings");
+    createNestedManager({ "general-purpose": child, grandchild });
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    expect(record.status).toBe("running");
+    expect(child.session.sendCustomMessage).not.toHaveBeenCalled();
+
+    releaseGrandchild();
+    await record.promise;
+
+    const grandchildId = expectDefined(grandchildIds[0], "grandchild id");
+    expect(getRecord(manager, grandchildId).status).toBe("completed");
+    expect(child.session.sendCustomMessage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        customType: "subagent-notification",
+        content: expect.stringContaining(`<task-id>${grandchildId}</task-id>`),
+      }),
+      { triggerTurn: true },
+    );
+    expect(firstCall(child.session.sendCustomMessage.mock.calls)[0].content).toContain(
+      "grandchild findings",
+    );
+    expect(record.status).toBe("completed");
+    expect(record.result).toBe("child after delivery");
+    expect(record.waitingOn).toBe(0);
+  });
+
+  it("reports when a child starts and stops waiting on its grandchild", async () => {
+    const changes: Array<[string, number]> = [];
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    const releaseGrandchild = holdPrompt(grandchild, "grandchild");
+    createNestedManager(
+      { "general-purpose": child, grandchild },
+      { observer: { onSubagentChanged: (r) => changes.push([r.id, r.waitingOn]) } },
+    );
+
+    const { record } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    expect(changes).toEqual([[record.id, 1]]);
+
+    releaseGrandchild();
+    await record.promise;
+    // The grandchild is a background run, so its own completion is not a change event.
+    expect(changes).toEqual([
+      [record.id, 1],
+      [record.id, 0],
+    ]);
+  });
+
+  it("releases a waiting child's slot at maxConcurrent 1 and gives it back ahead of queued work", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    const other = createScriptedSession("other");
+    const releaseGrandchild = holdPrompt(grandchild, "grandchild");
+    const { promise: deliveryGate, resolve: releaseDelivery } = Promise.withResolvers<void>();
+    child.session.sendCustomMessage.mockImplementation(async (_message, options) => {
+      if (!options?.triggerTurn) return;
+      await deliveryGate;
+      child.answer("child after delivery");
+    });
+    createNestedManager({ "general-purpose": child, grandchild, other }, { maxConcurrent: 1 });
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    const grandchildRecord = getRecord(manager, expectDefined(grandchildIds[0], "grandchild id"));
+    // The child no longer holds the only slot, so its grandchild runs.
+    await vi.waitFor(() => expect(grandchild.session.prompt).toHaveBeenCalled());
+    expect(grandchildRecord.status).toBe("running");
+
+    const otherId = manager.spawn(STUB_SNAPSHOT, "other", "other task", {
+      description: "other",
+      isBackground: true,
+    });
+    expect(getRecord(manager, otherId).status).toBe("queued");
+
+    releaseGrandchild();
+    await grandchildRecord.promise;
+    // The freed slot goes back to the child, not to the queued sibling.
+    await vi.waitFor(() => expect(child.session.sendCustomMessage).toHaveBeenCalled());
+    expect(getRecord(manager, otherId).status).toBe("queued");
+
+    releaseDelivery();
+    await record.promise;
+    expect(record.result).toBe("child after delivery");
+    await getRecord(manager, otherId).promise;
+    expect(getRecord(manager, otherId).status).toBe("completed");
+  });
+
+  it("stopping a waiting child stops its grandchild and ends the child as stopped", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    holdPrompt(grandchild, "grandchild");
+    createNestedManager({ "general-purpose": child, grandchild });
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    const grandchildRecord = getRecord(manager, expectDefined(grandchildIds[0], "grandchild id"));
+    await vi.waitFor(() => expect(grandchild.session.prompt).toHaveBeenCalled());
+
+    expect(manager.abort(record.id)).toBe(true);
+    expect(grandchildRecord.status).toBe("stopped");
+    await Promise.all([record.promise, grandchildRecord.promise]);
+
+    expect(record.status).toBe("stopped");
+    expect(grandchildRecord.status).toBe("stopped");
+    expect(child.session.sendCustomMessage).not.toHaveBeenCalled();
+  });
+
+  it("a stopped child unwinds without waiting for a slot its grandchild still holds", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    const releaseGrandchild = holdPrompt(grandchild, "grandchild", { honourAbort: false });
+    const after = createScriptedSession("after");
+    holdPrompt(after, "after");
+    createNestedManager(
+      {
+        "general-purpose": child,
+        grandchild,
+        next: createScriptedSession("next"),
+        after,
+        last: createScriptedSession("last"),
+      },
+      { maxConcurrent: 1 },
+    );
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    const grandchildRecord = getRecord(manager, expectDefined(grandchildIds[0], "grandchild id"));
+    await vi.waitFor(() => expect(grandchild.session.prompt).toHaveBeenCalled());
+
+    let childSettled = false;
+    void record.promise?.then(() => {
+      childSettled = true;
+    });
+    manager.abort(record.id);
+    await vi.waitFor(() => expect(childSettled).toBe(true));
+    expect(record.status).toBe("stopped");
+
+    // The grandchild's run still holds the only slot.
+    const nextId = manager.spawn(STUB_SNAPSHOT, "next", "next task", {
+      description: "next",
+      isBackground: true,
+    });
+    expect(getRecord(manager, nextId).status).toBe("queued");
+
+    releaseGrandchild();
+    await grandchildRecord.promise;
+    await vi.waitFor(() => expect(getRecord(manager, nextId).status).toBe("completed"));
+    // The suspended child's settlement freed no extra slot: one runs, the next queues.
+    const spawnTopLevel = (type: string) =>
+      getRecord(
+        manager,
+        manager.spawn(STUB_SNAPSHOT, type, `${type} task`, {
+          description: type,
+          isBackground: true,
+        }),
+      );
+    expect(spawnTopLevel("after").status).toBe("running");
+    expect(spawnTopLevel("last").status).toBe("queued");
+  });
+
+  it("a child whose run fails stops the grandchild it left running", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    holdPrompt(grandchild, "grandchild");
+    createNestedManager({ "general-purpose": child, grandchild });
+
+    let childId = "";
+    let grandchildId = "";
+    child.session.prompt.mockImplementationOnce(async () => {
+      grandchildId = spawnNested(childId, "grandchild");
+      throw new Error("provider down");
+    });
+    childId = spawnBg(manager, "child task", "child");
+    const record = getRecord(manager, childId);
+    await record.promise;
+
+    expect(record.status).toBe("error");
+    const grandchildRecord = getRecord(manager, grandchildId);
+    expect(grandchildRecord.status).toBe("stopped");
+    await grandchildRecord.promise;
+    expect(grandchildRecord.status).toBe("stopped");
+
+    // The grandchild stopped because the run ended; a later resume must not
+    // replay its completion as a notification.
+    await manager.resume(childId, "try again");
+    expect(record.status).toBe("completed");
+    expect(child.session.sendCustomMessage).not.toHaveBeenCalled();
+  });
+
+  it("abortAll stops agents at every depth, including a queued grandchild", async () => {
+    const child = createScriptedSession("child");
+    const first = createScriptedSession("first");
+    const second = createScriptedSession("second");
+    holdPrompt(first, "first");
+    createNestedManager({ "general-purpose": child, first, second }, { maxConcurrent: 1 });
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["first", "second"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(2));
+    const [firstRecord, secondRecord] = grandchildIds.map((id) => getRecord(manager, id));
+    if (!firstRecord || !secondRecord) throw new Error("grandchildren should be spawned");
+    await vi.waitFor(() => expect(first.session.prompt).toHaveBeenCalled());
+    expect(secondRecord.status).toBe("queued");
+
+    expect(manager.abortAll()).toBe(3);
+    await Promise.all([record.promise, firstRecord.promise, secondRecord.promise]);
+
+    expect([record.status, firstRecord.status, secondRecord.status]).toEqual([
+      "stopped",
+      "stopped",
+      "stopped",
+    ]);
+    expect(second.session.prompt).not.toHaveBeenCalled();
+    expect(manager.hasRunning()).toBe(false);
+  });
+
+  it("delivers only unconsumed grandchild results, together in one segment", async () => {
+    const child = createScriptedSession("child");
+    const sessions = {
+      "general-purpose": child,
+      consumed: createScriptedSession("consumed"),
+      second: createScriptedSession("second"),
+      third: createScriptedSession("third"),
+    };
+    createNestedManager(sessions);
+
+    let childId = "";
+    const grandchildIds: string[] = [];
+    // The child collects one result itself before its turn ends, as
+    // get_subagent_result would; the other two complete meanwhile.
+    child.session.prompt.mockImplementationOnce(async () => {
+      for (const type of ["consumed", "second", "third"]) {
+        grandchildIds.push(spawnNested(childId, type));
+      }
+      const records = grandchildIds.map((id) => getRecord(manager, id));
+      await Promise.all(records.map((r) => r.promise));
+      records[0]?.markConsumed();
+      child.answer("child");
+    });
+    childId = spawnBg(manager, "child task", "child");
+    const record = getRecord(manager, childId);
+    await record.promise;
+
+    const [, secondId, thirdId] = grandchildIds;
+    const calls = child.session.sendCustomMessage.mock.calls;
+    expect(calls.map(([message, options]) => [message.content, options])).toEqual([
+      [expect.stringContaining(`<task-id>${secondId}</task-id>`), { triggerTurn: false }],
+      [expect.stringContaining(`<task-id>${thirdId}</task-id>`), { triggerTurn: true }],
+    ]);
+    expect(record.result).toBe("child after delivery");
+  });
+
+  it("does not deliver a grandchild result the child already collected", async () => {
+    const child = createScriptedSession("child");
+    createNestedManager({ "general-purpose": child, grandchild: createScriptedSession("g") });
+
+    let childId = "";
+    child.session.prompt.mockImplementationOnce(async () => {
+      const grandchild = getRecord(manager, spawnNested(childId, "grandchild"));
+      await grandchild.promise;
+      grandchild.markConsumed();
+      child.answer("child collected");
+    });
+    childId = spawnBg(manager, "child task", "child");
+    const record = getRecord(manager, childId);
+    await record.promise;
+
+    expect(child.session.sendCustomMessage).not.toHaveBeenCalled();
+    expect(record.result).toBe("child collected");
+  });
+
+  it("turns a steer sent while the child waits into a new prompt segment", async () => {
+    const child = createScriptedSession("child");
+    const grandchild = createScriptedSession("grandchild");
+    const releaseGrandchild = holdPrompt(grandchild, "grandchild");
+    createNestedManager({ "general-purpose": child, grandchild });
+
+    const { record } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+
+    await expect(record.steer("also check the tests")).resolves.toEqual({ kind: "delivered" });
+    await vi.waitFor(() => expect(child.session.prompt).toHaveBeenCalledTimes(2));
+    expect(child.session.prompt).toHaveBeenLastCalledWith("also check the tests", {
+      expandPromptTemplates: false,
+    });
+    expect(child.session.steer).not.toHaveBeenCalled();
+    // Still waiting on the grandchild after the steered segment.
+    await vi.waitFor(() => expect(record.waitingOn).toBe(1));
+    expect(record.status).toBe("running");
+
+    releaseGrandchild();
+    await record.promise;
+    expect(child.session.sendCustomMessage).toHaveBeenCalledOnce();
+    expect(record.result).toBe("child after delivery");
+  });
+
+  it("reports a grandchild's completion to its owner, not to the top-level session", async () => {
+    const sendMessage = vi.fn();
+    const emit = vi.fn<(channel: string, data: unknown) => void>();
+    const appendEntry = vi.fn<(customType: string, data: unknown) => void>();
+    const events = new SubagentEventsObserver({
+      emit,
+      appendEntry,
+      notifications: new NotificationManager(sendMessage),
+    });
+    const child = createScriptedSession("child");
+    createNestedManager(
+      { "general-purpose": child, grandchild: createScriptedSession("grandchild") },
+      {
+        observer: {
+          onSubagentCreated: (r) => events.onSubagentCreated(r),
+          onSubagentCompleted: (r) => events.onSubagentCompleted(r),
+        },
+      },
+    );
+
+    const { record, grandchildIds } = spawnChildWithGrandchildren(child, ["grandchild"]);
+    await record.promise;
+    const grandchildId = expectDefined(grandchildIds[0], "grandchild id");
+
+    expect(emit).toHaveBeenCalledWith(
+      "subagents:completed",
+      expect.objectContaining({ id: grandchildId, parentAgentId: record.id, depth: 2 }),
+    );
+    expect(appendEntry).toHaveBeenCalledWith(
+      "subagents:record",
+      expect.objectContaining({ id: grandchildId, parentAgentId: record.id, depth: 2 }),
+    );
+    expect(child.session.sendCustomMessage).toHaveBeenCalledOnce();
+    expect(sendMessage).toHaveBeenCalledOnce();
+    expect(firstCall(sendMessage.mock.calls)[0]).toMatchObject({
+      content: expect.stringContaining(`<task-id>${record.id}</task-id>`),
+    });
   });
 });

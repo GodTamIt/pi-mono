@@ -145,6 +145,11 @@ export class AgentWidget implements SubagentManagerObserver {
     this.update();
   }
 
+  /** A nested run finished or a waiting count changed — render; RPC has no refresh timer. */
+  onSubagentChanged(_record: Subagent) {
+    this.update();
+  }
+
   /** A subagent finished a resume — render so the refreshed result is shown. */
   onSubagentResumed(_record: Subagent) {
     this.update();
@@ -184,7 +189,9 @@ export class AgentWidget implements SubagentManagerObserver {
   private listBackgroundAgents(): Subagent[] {
     return this.manager
       .listAgents()
-      .filter((record) => record.invocation?.runInBackground === true);
+      .filter(
+        (record) => record.invocation?.runInBackground === true || record.ownerId !== undefined,
+      );
   }
 
   /** Project a live Subagent record onto a pure-data WidgetAgent snapshot. */
@@ -209,6 +216,8 @@ export class AgentWidget implements SubagentManagerObserver {
       activeTools: record.activeTools,
       responseText: record.responseText,
       contextPercent: record.getContextPercent(),
+      ownerId: record.ownerId,
+      waitingOn: record.waitingOn,
     };
   }
 

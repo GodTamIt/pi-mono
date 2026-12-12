@@ -9,12 +9,14 @@ function toast(message: string) {
 function makeSettings() {
   return {
     maxConcurrent: 4,
+    maxDepth: 2,
     defaultMaxTurns: undefined as number | undefined,
     graceTurns: undefined as number | undefined,
     consumedSessionRetentionMinutes: 10,
     unconsumedSessionRetentionMinutes: 720,
     abortAllOnInterrupt: true,
     applyMaxConcurrent: vi.fn(() => toast("Max concurrency updated")),
+    applyMaxDepth: vi.fn(() => toast("Max subagent depth updated")),
     applyDefaultMaxTurns: vi.fn(() => toast("Default max turns updated")),
     applyGraceTurns: vi.fn(() => toast("Grace turns updated")),
     applyConsumedSessionRetentionMinutes: vi.fn(() => toast("Consumed retention updated")),
@@ -36,6 +38,7 @@ describe("SubagentsSettingsHandler", () => {
 
     expect(ui.select).toHaveBeenCalledWith("Project settings (global defaults are read-only)", [
       "Max concurrency (current: 4)",
+      "Max subagent depth (current: 2)",
       "Default max turns (current: unlimited)",
       "Grace turns (current: unlimited)",
       "Consumed-session retention (current: 10 min)",
@@ -80,6 +83,30 @@ describe("SubagentsSettingsHandler", () => {
       expect(ui.notify).toHaveBeenCalledWith("Must be an integer from 1 through 1024.", "warning");
     },
   );
+});
+
+describe("SubagentsSettingsHandler — max subagent depth", () => {
+  it("applies a valid depth", async () => {
+    const { handler, settings } = makeHandler();
+    const ui = makeMenuUI(["Max subagent depth (current: 2)"]);
+    ui.input.mockResolvedValue("3");
+
+    await handler.handle({ ui });
+
+    expect(settings.applyMaxDepth).toHaveBeenCalledWith(3);
+    expect(ui.notify).toHaveBeenCalledWith("Max subagent depth updated", "info");
+  });
+
+  it("rejects a depth above 16", async () => {
+    const { handler, settings } = makeHandler();
+    const ui = makeMenuUI(["Max subagent depth (current: 2)"]);
+    ui.input.mockResolvedValue("17");
+
+    await handler.handle({ ui });
+
+    expect(settings.applyMaxDepth).not.toHaveBeenCalled();
+    expect(ui.notify).toHaveBeenCalledWith("Must be an integer from 1 through 16.", "warning");
+  });
 });
 
 describe("SubagentsSettingsHandler — optional turn budgets", () => {

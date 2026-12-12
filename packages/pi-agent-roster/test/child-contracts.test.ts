@@ -218,12 +218,14 @@ describe("settings and service boundaries", () => {
   it("lets the project UI clear either budget without writing a finite default", async () => {
     const settings = {
       maxConcurrent: 4,
+      maxDepth: 2,
       defaultMaxTurns: 10,
       graceTurns: 3,
       consumedSessionRetentionMinutes: 10,
       unconsumedSessionRetentionMinutes: 720,
       abortAllOnInterrupt: true,
       applyMaxConcurrent: vi.fn(),
+      applyMaxDepth: vi.fn(),
       applyDefaultMaxTurns: vi.fn(() => ({ message: "ok", level: "info" as const })),
       applyGraceTurns: vi.fn(() => ({ message: "ok", level: "info" as const })),
       applyConsumedSessionRetentionMinutes: vi.fn(),

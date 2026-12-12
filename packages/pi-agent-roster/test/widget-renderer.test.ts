@@ -262,6 +262,34 @@ describe("width and row budgets", () => {
     expect(lines.length).toBeLessThanOrEqual(7);
   });
 
+  it("trims completions from the bottom before failures, queued, or running rows", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const done = Array.from({ length: 12 }, (_, i) =>
+      makeAgent({
+        id: `done-${i}`,
+        status: "completed",
+        completedAt: NOW,
+        description: `DONE-${i}`,
+      }),
+    );
+    const lines = render(
+      [
+        ...done,
+        makeAgent({ id: "fail", status: "error", completedAt: NOW, error: "FAIL" }),
+        makeAgent({ id: "queue", status: "queued", description: "QUEUE" }),
+        makeAgent({ id: "run", description: "RUN" }),
+      ],
+      100,
+    );
+    expect(lines).toHaveLength(12);
+    const index = (text: string) => lines.findIndex((line) => line.includes(text));
+    const order = ["RUN", "QUEUE", "FAIL", "DONE-0", "DONE-4"].map(index);
+    expect(order.every((position) => position > 0)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(index("DONE-5")).toBe(-1);
+    expect(lines.at(-1)).toBe("└─ hidden: 7 completed");
+  });
+
   it("remains width-safe down to a one-column render surface", () => {
     vi.spyOn(Date, "now").mockReturnValue(NOW);
     for (const width of [1, 2, 4, 8, 16, 24]) {
@@ -285,5 +313,89 @@ describe("width and row budgets", () => {
       shouldShowFinished: () => false,
     });
     expect(lines).toEqual([]);
+  });
+});
+
+describe("nested agents", () => {
+  const tree = () => [
+    makeAgent({ id: "root", description: "plan the migration", waitingOn: 1 }),
+    makeAgent({ id: "other", description: "unrelated sibling", status: "queued" }),
+    makeAgent({ id: "child", ownerId: "root", description: "scan the schema" }),
+    makeAgent({ id: "grandchild", ownerId: "child", description: "read one table" }),
+  ];
+
+  it("indents each agent under the agent that spawned it, within its branch", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const lines = render(tree(), 120);
+    expect(lines[0]).toContain("3 running · 1 queued");
+    const index = (text: string) => lines.findIndex((line) => line.includes(text));
+    expect(lines[index("waiting for 1 agent · plan the migration")]).toMatch(/^│ {2}waiting/);
+    expect(lines[index("scan the schema") - 1]).toMatch(/^│ {2}↳ /);
+    expect(lines[index("scan the schema")]).toMatch(/^│ {4}scan/);
+    expect(lines[index("read one table") - 1]).toMatch(/^│ {4}↳ /);
+    expect(lines[index("read one table")]).toMatch(/^│ {6}read/);
+    // The queued sibling is the last top-level branch, after the root's whole subtree.
+    expect(index("unrelated sibling")).toBeGreaterThan(index("read one table"));
+    expect(lines[index("unrelated sibling") - 1]).toMatch(/^└─ /);
+  });
+
+  it("labels only top-level rows as background agents", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const lines = render(
+      [
+        ...tree(),
+        makeAgent({ id: "done", ownerId: "root", status: "completed", completedAt: NOW }),
+      ],
+      120,
+    );
+    const headerOf = (text: string) => lines[lines.findIndex((line) => line.includes(text)) - 1];
+    expect(headerOf("plan the migration")).toContain("Background · running");
+    expect(headerOf("scan the schema")).toMatch(/↳ ⠋ Agent {2}running/);
+    expect(headerOf("scan the schema")).not.toContain("Background");
+    const finishedNested = lines.find((line) => line.includes("completed ·"));
+    expect(finishedNested).toMatch(/↳ ✓ Agent {2}completed · /);
+  });
+
+  it("keeps an older running agent visible when a newer orchestrator's finished children overflow", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const children = Array.from({ length: 9 }, (_, i) =>
+      makeAgent({
+        id: `step-${i}`,
+        ownerId: "orchestrator",
+        status: "completed",
+        completedAt: NOW,
+        description: `STEP-${i}`,
+      }),
+    );
+    // Newest first, as the widget lists them: the older root renders below the subtree.
+    const lines = render(
+      [
+        makeAgent({ id: "orchestrator", description: "ORCHESTRATE" }),
+        ...children,
+        makeAgent({ id: "older", startedAt: NOW - 60_000, description: "OLDER-ROOT" }),
+      ],
+      120,
+    );
+    expect(lines.length).toBeLessThanOrEqual(12);
+    const index = (text: string) => lines.findIndex((line) => line.includes(text));
+    expect(index("OLDER-ROOT")).toBeGreaterThan(index("STEP-5"));
+    expect(index("STEP-5")).toBeGreaterThan(index("ORCHESTRATE"));
+    // The bottom-most finished nested rows go first; the rest keep tree order.
+    expect([6, 7, 8].map((i) => index(`STEP-${i}`))).toEqual([-1, -1, -1]);
+    expect(lines.at(-1)).toBe("└─ hidden: 3 completed");
+  });
+
+  it("treats an agent whose owner is not shown as a top-level row", () => {
+    const lines = render([makeAgent({ id: "orphan", ownerId: "gone", description: "lone" })]);
+    expect(lines[1]).toMatch(/^└─ /);
+  });
+
+  it("stays within narrow and wide widths", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    for (const width of [12, 24, 40, 80, 160]) {
+      for (const line of render(tree(), width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+    }
   });
 });

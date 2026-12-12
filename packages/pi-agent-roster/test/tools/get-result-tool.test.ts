@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
+import { childScope, topLevelScope } from "../../src/delegation/scope.ts";
 import {
   GetResultTool,
   type GetResultToolContext,
   type GetResultToolManager,
+  NESTED_WAIT_YIELDED_NOTE,
   WAIT_YIELDED_NOTE,
 } from "../../src/tools/get-result-tool.ts";
 import { PENDING_MESSAGE_POLL_MS } from "../../src/tools/yield-to-user.ts";
@@ -265,6 +267,28 @@ describe("GetResultTool", () => {
     expect(record.consumed).toBe(false);
   });
 
+  it("tells a delegating child its own steer interrupted the wait, not a user", async () => {
+    const record = neverSettlingRecord();
+    const owned = Object.assign(record, {
+      lineage: { ownerId: "lead-1", depth: 2, remainingDepth: 0 },
+    });
+    const tool = new GetResultTool(
+      makeManager(new Map([["agent-1", owned]])),
+      testRegistry,
+      childScope({ ownerId: "lead-1", lineageFor: () => "unused", whileBlocked: (wait) => wait() }),
+    );
+    const result = await tool.execute(
+      "tc-1",
+      { agent_id: "agent-1", wait: true },
+      new AbortController().signal,
+      undefined,
+      { hasPendingMessages: () => true },
+    );
+    const text = result.content[0]?.text ?? "";
+    expect(text.startsWith(NESTED_WAIT_YIELDED_NOTE)).toBe(true);
+    expect(text).not.toContain("the user");
+  });
+
   it("treats a stale context as having no pending messages", async () => {
     const record = neverSettlingRecord();
     const controller = new AbortController();
@@ -298,5 +322,78 @@ describe("GetResultTool", () => {
     controller.abort();
     const result = await resultPromise;
     expect(result.content[0]?.text).not.toContain(WAIT_YIELDED_NOTE);
+  });
+});
+
+describe("GetResultTool — delegation scope", () => {
+  function nestedRecord(): Subagent {
+    return createTestSubagent({
+      id: "grandchild",
+      lineage: { ownerId: "lead-1", depth: 2, remainingDepth: 0 },
+      result: "nested findings",
+    });
+  }
+
+  it("lets the top-level session inspect a nested result without collecting it", async () => {
+    const record = nestedRecord();
+    const tool = new GetResultTool(
+      makeManager(new Map([["grandchild", record]])),
+      testRegistry,
+      topLevelScope({}),
+    );
+
+    const result = await tool.execute(
+      "tc-1",
+      { agent_id: "grandchild" },
+      new AbortController().signal,
+      undefined,
+      STUB_CTX,
+    );
+
+    expect(result.content[0]?.text).toContain("nested findings");
+    expect(record.consumed).toBe(false);
+  });
+
+  it("collects the result for the agent that spawned it", async () => {
+    const record = nestedRecord();
+    const tool = new GetResultTool(
+      makeManager(new Map([["grandchild", record]])),
+      testRegistry,
+      childScope({ ownerId: "lead-1", lineageFor: () => "unused", whileBlocked: (wait) => wait() }),
+    );
+
+    await tool.execute(
+      "tc-1",
+      { agent_id: "grandchild" },
+      new AbortController().signal,
+      undefined,
+      STUB_CTX,
+    );
+
+    expect(record.consumed).toBe(true);
+  });
+
+  it("waits with the owner's concurrency slot released", async () => {
+    const record = nestedRecord();
+    let blocked = 0;
+    const whileBlocked = <T>(wait: () => Promise<T>) => {
+      blocked++;
+      return wait();
+    };
+    const tool = new GetResultTool(
+      makeManager(new Map([["grandchild", record]])),
+      testRegistry,
+      childScope({ ownerId: "lead-1", lineageFor: () => "unused", whileBlocked }),
+    );
+
+    await tool.execute(
+      "tc-1",
+      { agent_id: "grandchild", wait: true },
+      new AbortController().signal,
+      undefined,
+      STUB_CTX,
+    );
+
+    expect(blocked).toBe(1);
   });
 });

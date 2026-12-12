@@ -1,6 +1,6 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SubagentSession } from "../../src/lifecycle/subagent-session.ts";
+import { SubagentSession, type TurnMessage } from "../../src/lifecycle/subagent-session.ts";
 import { createChildLifecycleMock } from "../helpers/subagent-session-io.ts";
 
 // ── Session mock factory ───────────────────────────────────────────────────────
@@ -17,7 +17,9 @@ function createSession(finalText: string) {
     messages: [] as unknown[],
     subscribe: vi.fn((listener: (event: unknown) => void) => {
       listeners.push(listener);
-      return () => {};
+      return () => {
+        listeners.splice(listeners.indexOf(listener), 1);
+      };
     }),
     prompt: vi.fn(async () => {
       session.messages.push({
@@ -27,6 +29,9 @@ function createSession(finalText: string) {
     }),
     abort: vi.fn(),
     steer: vi.fn().mockResolvedValue(undefined),
+    sendCustomMessage: vi.fn(
+      async (_message: unknown, _options?: { triggerTurn?: boolean }): Promise<void> => {},
+    ),
     dispose: vi.fn(() => {
       calls.push("dispose");
     }),
@@ -294,6 +299,111 @@ describe("SubagentSession — runTurnLoop lifecycle events", () => {
     await expect(sub.runTurnLoop("go", {})).rejects.toThrow("prompt failed");
     expect(lifecycle.completed).not.toHaveBeenCalled();
     expect(lifecycle.disposed).not.toHaveBeenCalled();
+  });
+});
+
+describe("SubagentSession — runTurnLoop afterPrompt segments", () => {
+  function completion(content: string): TurnMessage {
+    return { customType: "subagent-notification", content, display: true };
+  }
+
+  /** Program sendCustomMessage so a triggering delivery runs `turns` turns and replies. */
+  function programDelivery(
+    session: ReturnType<typeof createSession>["session"],
+    listeners: ReturnType<typeof createSession>["listeners"],
+    turns: number,
+    finalText: string,
+  ) {
+    session.sendCustomMessage = vi.fn(async (_message, options) => {
+      if (!options?.triggerTurn) return;
+      for (let i = 0; i < turns; i++) emitTurnEnd(listeners);
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: finalText }] });
+    });
+  }
+
+  it("counts turns across segments, so the soft limit can fire in a delivery", async () => {
+    const { session, listeners } = createSession("first");
+    programTurns(session, listeners, 2, "first");
+    programDelivery(session, listeners, 1, "after children");
+    const { sub } = makeSubagentSession(session, { lifecycle });
+
+    const result = await sub.runTurnLoop("go", {
+      maxTurns: 3,
+      graceTurns: 5,
+      afterPrompt: async (run) => {
+        expect(session.steer).not.toHaveBeenCalled();
+        expect(lifecycle.completed).not.toHaveBeenCalled();
+        await run.deliver([completion("child done")]);
+      },
+    });
+
+    expect(session.steer).toHaveBeenCalledWith(expect.stringContaining("turn limit"));
+    expect(result).toEqual({ responseText: "after children", aborted: false, steered: true });
+    expect(lifecycle.completed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ aborted: false, steered: true }),
+    );
+  });
+
+  it("reports the run exhausted once a later segment hits the hard limit", async () => {
+    const { session, listeners } = createSession("first");
+    programTurns(session, listeners, 1, "first");
+    programDelivery(session, listeners, 1, "cut off");
+    const { sub } = makeSubagentSession(session);
+    let exhaustedAfterPrompt: boolean | undefined;
+    let exhaustedAfterDelivery: boolean | undefined;
+
+    const result = await sub.runTurnLoop("go", {
+      maxTurns: 2,
+      graceTurns: 0,
+      afterPrompt: async (run) => {
+        exhaustedAfterPrompt = run.exhausted;
+        await run.deliver([completion("child done")]);
+        exhaustedAfterDelivery = run.exhausted;
+      },
+    });
+
+    expect(exhaustedAfterPrompt).toBe(false);
+    expect(exhaustedAfterDelivery).toBe(true);
+    expect(session.abort).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ aborted: true, steered: true });
+  });
+
+  it("delivers queued messages together, triggering a turn only on the last", async () => {
+    const { session } = createSession("first");
+    const { sub } = makeSubagentSession(session);
+    const messages = [completion("a"), completion("b"), completion("c")];
+
+    await sub.runTurnLoop("go", { afterPrompt: (run) => run.deliver(messages) });
+
+    expect(session.sendCustomMessage.mock.calls).toEqual([
+      [messages[0], { triggerTurn: false }],
+      [messages[1], { triggerTurn: false }],
+      [messages[2], { triggerTurn: true }],
+    ]);
+  });
+
+  it("runs a prompt segment from afterPrompt and returns its response", async () => {
+    const { session } = createSession("first");
+    const { sub } = makeSubagentSession(session, { lifecycle });
+    session.prompt.mockImplementationOnce(async () => {
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "first" }] });
+    });
+
+    const result = await sub.runTurnLoop("go", {
+      afterPrompt: async (run) => {
+        session.prompt.mockImplementationOnce(async () => {
+          session.messages.push({
+            role: "assistant",
+            content: [{ type: "text", text: "steered" }],
+          });
+        });
+        await run.prompt("change course");
+      },
+    });
+
+    expect(session.prompt.mock.calls).toEqual([["go"], ["change course"]]);
+    expect(result.responseText).toBe("steered");
+    expect(lifecycle.completed).toHaveBeenCalledOnce();
   });
 });
 

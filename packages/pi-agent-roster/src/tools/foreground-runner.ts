@@ -1,4 +1,5 @@
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import type { SubagentLineage } from "../delegation/scope.ts";
 import type { ChildRuntimeBaseline } from "../lifecycle/child-runtime-baseline.ts";
 import type { AgentSpawnConfig } from "../lifecycle/subagent-manager.ts";
 import type { ParentSessionInfo, Subagent } from "../types.ts";
@@ -27,6 +28,7 @@ export interface ForegroundParams {
   config: ResolvedSpawnConfig;
   baseline: ChildRuntimeBaseline;
   parentSession: ParentSessionInfo;
+  lineage?: SubagentLineage | undefined;
 }
 
 /**
@@ -102,6 +104,7 @@ export async function runForeground(
       invocation: execution.agentInvocation,
       signal,
       parentSession: params.parentSession,
+      lineage: params.lineage,
       observer: {
         onSessionCreated: (agent) => {
           recordRef = agent;
@@ -156,14 +159,21 @@ export async function runForeground(
 /** The tool result for a child handed to the background mid-run. */
 function backgroundHandoffResult(record: Subagent, params: ForegroundParams) {
   const { identity, execution, presentation } = params.config;
+  // A delegating child is interrupted by its spawner's steer, not by a user.
+  const nested = params.lineage?.ownerId !== undefined;
   return textResult(
-    `Agent moved to background because the user sent a message.\n` +
+    (nested
+      ? `Agent moved to background because you were sent a steering message.\n`
+      : `Agent moved to background because the user sent a message.\n`) +
       `Agent ID: ${record.id}\n` +
       `Type: ${identity.displayName}\n` +
       `Description: ${execution.description}\n` +
       (record.outputFile ? `Output file: ${record.outputFile}\n` : "") +
-      `\nThe agent is still running. Respond to the user now; you will be notified ` +
-      `automatically when this agent completes.\n` +
+      (nested
+        ? `\nThe agent is still running. Handle the message now; its result is delivered to ` +
+          `you before your run ends.\n`
+        : `\nThe agent is still running. Respond to the user now; you will be notified ` +
+          `automatically when this agent completes.\n`) +
       `Use get_subagent_result to retrieve full results, or steer_subagent to send it messages.\n` +
       `Do not duplicate this agent's work.`,
     buildDetails({ ...presentation.detailBase, isBackground: true }, record, {

@@ -418,6 +418,43 @@ Review.`,
     expect(diagnostics).toHaveLength(4);
   });
 
+  it("parses allowed_thinking and max_depth", () => {
+    writeAgent(
+      "planner",
+      "---\nallowed_thinking: low, high\nthinking: high\nmax_depth: 2\n---\nPlan.",
+    );
+    writeAgent("worker", "---\nallowed_thinking: [medium]\n---\nWork.");
+    const agents = loadCustomAgents(tmpDir, () => {});
+    expect(agents.get("planner")).toMatchObject({ allowedThinking: ["low", "high"], maxDepth: 2 });
+    expect(agents.get("worker")).toMatchObject({ allowedThinking: ["medium"] });
+    expect(agents.get("worker")?.maxDepth).toBeUndefined();
+  });
+
+  it("rejects invalid allowed_thinking lists and levels outside them", () => {
+    const cases = {
+      empty: "allowed_thinking: []",
+      unsupported: "allowed_thinking: [low, turbo]",
+      duplicate: "allowed_thinking: [low, low]",
+      thinking: "allowed_thinking: [low]\nthinking: high",
+      stack: "allowed_thinking: [low]\nstacks:\n  deep:\n    model: a/b\n    thinking: high",
+      depth: "max_depth: 17",
+    };
+    for (const [name, yaml] of Object.entries(cases)) writeAgent(name, `---\n${yaml}\n---\nBad.`);
+    const diagnostics: string[] = [];
+    const result = loadCustomAgents(tmpDir, (diagnostic) => diagnostics.push(diagnostic.message));
+    expect(result.size).toBe(0);
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("allowed_thinking must list at least one thinking level"),
+        expect.stringContaining("allowed_thinking must be a supported thinking level"),
+        expect.stringContaining('allowed_thinking lists "low" more than once'),
+        expect.stringContaining(":thinking must be one of allowed_thinking: low"),
+        expect.stringContaining("stacks.deep.thinking must be one of allowed_thinking: low"),
+        expect.stringContaining("max_depth must be an integer from 0 through 16"),
+      ]),
+    );
+  });
+
   it("honors PI_CODING_AGENT_DIR for global custom agent discovery", () => {
     const altAgentDir = mkdtempSync(join(tmpdir(), "pi-alt-agent-"));
     const originalEnv = process.env.PI_CODING_AGENT_DIR;

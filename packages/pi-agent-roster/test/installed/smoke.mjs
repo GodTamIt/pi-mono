@@ -205,10 +205,22 @@ try {
     "layered",
     `---\ndescription: Project CLI primary\nmode: all\ndefault_stack: quick\nstacks:\n  quick:\n    model: openai/gpt-4.1-mini\n    thinking: low\n  thorough:\n    model: openai/gpt-4.1\n    thinking: high\npermission:\n  "*": deny\n  read: allow\n---\nPROJECT_PRIMARY_PROMPT_31af\n`,
   );
+  writeAgent(
+    projectAgents,
+    "planner",
+    `---\ndescription: Child that delegates one level further\nmode: subagent\nmodel: roster-faux/roster-faux-model\nmax_depth: 1\npermission:\n  "*": deny\n  read: allow\n  subagent: allow\n  get_subagent_result: allow\n---\nPLANNER_PROMPT_6c2e\n`,
+  );
+  writeAgent(
+    projectAgents,
+    "leaf",
+    `---\ndescription: Grandchild that only reports\nmode: subagent\nmodel: roster-faux/roster-faux-model\npermission:\n  "*": deny\n  read: allow\n---\nLEAF_PROMPT_e91d\n`,
+  );
   mkdirSync(join(workDir, ".pi"), { recursive: true });
+  // The packed roster stays loadable in child sessions so the nested scenario
+  // exercises its inert child copy against the parent's published service.
   writeFileSync(
     join(workDir, ".pi", "agent-roster.json"),
-    `${JSON.stringify({ maxConcurrent: 1, consumedSessionRetentionMinutes: 1, excludedExtensionPackages: [installedPackage] }, null, 2)}\n`,
+    `${JSON.stringify({ maxConcurrent: 1, maxDepth: 2, consumedSessionRetentionMinutes: 1 }, null, 2)}\n`,
   );
   writeFileSync(join(childWorkDir, "marker.txt"), "CHILD_WORKSPACE_f24a3d\n");
   writeFileSync(

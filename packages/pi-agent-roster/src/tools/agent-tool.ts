@@ -8,6 +8,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentTypeRegistry } from "../config/agent-types.ts";
 import { debugLog } from "../debug.ts";
+import { type DelegationScope, topLevelScope } from "../delegation/scope.ts";
 import type { ChildRuntimeBaseline } from "../lifecycle/child-runtime-baseline.ts";
 import type { AgentSpawnConfig } from "../lifecycle/subagent-manager.ts";
 import type { AgentStackOverrides } from "../stacks/stack-resolver.ts";
@@ -76,6 +77,10 @@ export interface AgentToolOptions {
   stackOverrides?: AgentStackOverrides | undefined;
   authorizeTarget?: ((type: string) => string | undefined) | undefined;
   getPropagatedStack?: (() => PropagatedStackSelection | undefined) | undefined;
+  /** The delegator these calls act for; defaults to the top-level session. */
+  scope?: DelegationScope | undefined;
+  /** Whether the caller's children may delegate in turn. Default: true. */
+  childrenCanDelegate?: boolean | undefined;
 }
 
 /** Narrow settings accessor — only the fields the Agent tool reads. */
@@ -91,6 +96,7 @@ export class AgentTool {
   private readonly typeListText: string;
   private readonly availableTypesText: string;
   private readonly agentGuidelines: string[];
+  private readonly scope: DelegationScope;
 
   constructor(
     private readonly manager: AgentToolManager,
@@ -101,9 +107,24 @@ export class AgentTool {
     private readonly options: AgentToolOptions = {},
     private readonly invocationRows?: InvocationRowRegistry | undefined,
   ) {
-    this.typeListText = buildTypeListText(registry, agentDir);
+    const showDelegation = options.childrenCanDelegate ?? true;
+    this.typeListText = buildTypeListText(registry, agentDir, { showDelegation });
     this.availableTypesText = registry.getSubagentTypes().join(", ");
-    this.agentGuidelines = buildAgentGuidelines(registry);
+    this.scope = options.scope ?? topLevelScope({});
+    const marksDelegation =
+      showDelegation &&
+      registry
+        .getSubagentTypes()
+        .some((name) => (registry.resolveAgentConfig(name).maxDepth ?? 0) > 0);
+    this.agentGuidelines = [
+      ...(marksDelegation
+        ? [
+            '- Agents marked "can delegate" may split their task across their own subagents; ' +
+              "give them the whole problem rather than splitting it for them.",
+          ]
+        : []),
+      ...buildAgentGuidelines(registry),
+    ];
   }
 
   async execute(
@@ -123,9 +144,14 @@ export class AgentTool {
       const resumeId = typeof params.resume === "string" ? params.resume.trim() : "";
       if (!resumeId) return textResult("resume must be a non-empty string");
       const existing = this.manager.getRecord(resumeId);
-      if (!existing) {
+      if (!existing || !this.scope.canAccess(existing)) {
         return textResult(
           `Agent not found: "${resumeId}". Records are cleared at session start/switch, so it may be from a previous session.`,
+        );
+      }
+      if (!this.scope.owns(existing)) {
+        return textResult(
+          `Agent "${resumeId}" was spawned by another agent; only the agent that spawned it can resume it.`,
         );
       }
       const authorizationError = this.options.authorizeTarget?.(existing.type);
@@ -181,7 +207,7 @@ export class AgentTool {
             `Do not duplicate this agent's work.`,
         );
       }
-      const record = await resume;
+      const record = await this.scope.whileBlocked(() => resume);
       if (!record) {
         return textResult(`Failed to resume agent "${resumeId}".`);
       }
@@ -204,6 +230,10 @@ export class AgentTool {
     if ("error" in config) return textResult(config.error);
     const authorizationError = this.options.authorizeTarget?.(config.identity.subagentType);
     if (authorizationError) return textResult(authorizationError);
+    const lineage = this.scope.lineageFor(
+      this.registry.resolveAgentConfig(config.identity.subagentType),
+    );
+    if (typeof lineage === "string") return textResult(lineage);
     if (config.execution.notice) ctx.ui.notify(config.execution.notice, "warning");
 
     const baseline = this.runtime.buildChildBaseline();
@@ -220,12 +250,21 @@ export class AgentTool {
         config,
         baseline,
         parentSession,
+        lineage,
         settings: this.settings,
       });
     }
 
     // ---- Foreground execution — stream progress via onUpdate ----
-    return runForeground(this.manager, { config, baseline, parentSession }, signal, onUpdate, ctx);
+    return this.scope.whileBlocked(() =>
+      runForeground(
+        this.manager,
+        { config, baseline, parentSession, lineage },
+        signal,
+        onUpdate,
+        ctx,
+      ),
+    );
   }
 
   toToolDefinition() {
@@ -234,13 +273,26 @@ export class AgentTool {
     const invocationRows = this.invocationRows;
     const getRecord = (id: string) => this.manager.getRecord(id);
 
+    // A delegating child has no user, and its background results arrive
+    // before its run ends rather than as new top-level turns.
+    const nested = this.scope.ownerId !== undefined;
     const guidelines = [
-      "- Foreground calls block you and the user until the child finishes; use them only for " +
-        "short tasks whose result you need immediately.",
-      "- Prefer run_in_background for long or parallel work. After launching, keep working or " +
-        "end your turn: you are notified automatically when it completes, and the user can " +
-        "keep talking to you meanwhile. Do not poll or wait on it unless your very next step " +
-        "requires the result.",
+      nested
+        ? "- Foreground calls block you until the child finishes; use them only for short " +
+          "tasks whose result you need immediately."
+        : "- Foreground calls block you and the user until the child finishes; use them only " +
+          "for short tasks whose result you need immediately.",
+      nested
+        ? "- Prefer run_in_background for long or parallel work. After launching, keep working " +
+          "or end your turn: each result is delivered to you before your run ends. Do not " +
+          "poll or wait on it unless your very next step requires the result."
+        : "- Prefer run_in_background for long or parallel work. After launching, keep working " +
+          "or end your turn: you are notified automatically when it completes, and the user " +
+          "can keep talking to you meanwhile. Do not poll or wait on it unless your very next " +
+          "step requires the result.",
+      "- Models have different effective thinking ranges; some need at least a certain level " +
+        "to work well. Most agent descriptions say which thinking levels to pick: follow " +
+        "them, otherwise match the task's difficulty. Omit thinking to use the stack's level.",
       ...this.agentGuidelines,
     ].join("\n");
 
@@ -283,7 +335,8 @@ ${guidelines}
           thinking: Type.Optional(
             Type.String({
               description:
-                "Thinking level override when Pi's default primary is active. Unavailable when a roster primary propagates its stack.",
+                "Optional thinking level for this child, within the agent's listed levels if " +
+                "any. Omit to inherit the stack's level.",
             }),
           ),
           stack: Type.Optional(

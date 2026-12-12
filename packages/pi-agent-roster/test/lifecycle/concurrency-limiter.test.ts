@@ -80,6 +80,107 @@ describe("ConcurrencyLimiter", () => {
     expect(limiter.admit()).toEqual([]);
   });
 
+  it("suspend frees an admitted ID's slot for the next queued ID", () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    void limiter.schedule("owner");
+    void limiter.schedule("child");
+    expect(limiter.admit()).toEqual(["owner"]);
+    expect(limiter.admit()).toEqual([]);
+
+    expect(limiter.suspend("owner")).toBe(true);
+    expect(limiter.suspend("owner")).toBe(false);
+    expect(limiter.admit()).toEqual(["child"]);
+  });
+
+  it("refuses to suspend an ID that was never admitted", () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    void limiter.schedule("active");
+    void limiter.schedule("pending");
+    limiter.admit();
+    expect(limiter.suspend("pending")).toBe(false);
+    expect(limiter.suspend("unknown")).toBe(false);
+    expect(limiter.admit()).toEqual([]);
+  });
+
+  it("grants a reacquiring ID the next free slot ahead of queued IDs", async () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    void limiter.schedule("owner");
+    void limiter.schedule("child");
+    void limiter.schedule("later");
+    limiter.admit();
+    limiter.suspend("owner");
+    expect(limiter.admit()).toEqual(["child"]);
+
+    let granted = false;
+    const reacquired = limiter.reacquire("owner").then(() => {
+      granted = true;
+    });
+    expect(limiter.admit()).toEqual([]);
+    await Promise.resolve();
+    expect(granted).toBe(false);
+
+    limiter.settle("child");
+    expect(limiter.admit()).toEqual([]);
+    await reacquired;
+    expect(granted).toBe(true);
+
+    limiter.settle("owner");
+    expect(limiter.admit()).toEqual(["later"]);
+  });
+
+  it("settling a suspended ID does not release a second slot", async () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    const owner = limiter.schedule("owner");
+    void limiter.schedule("child");
+    void limiter.schedule("later");
+    limiter.admit();
+    limiter.suspend("owner");
+    expect(limiter.admit()).toEqual(["child"]);
+
+    limiter.settle("owner");
+    await expect(owner).resolves.toBeUndefined();
+    expect(limiter.admit()).toEqual([]);
+
+    limiter.settle("child");
+    expect(limiter.admit()).toEqual(["later"]);
+  });
+
+  it("settling a suspended ID withdraws its pending reacquire", async () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    void limiter.schedule("owner");
+    void limiter.schedule("child");
+    void limiter.schedule("later");
+    limiter.admit();
+    limiter.suspend("owner");
+    limiter.admit();
+    const reacquired = limiter.reacquire("owner");
+
+    limiter.settle("owner");
+    await reacquired;
+    limiter.settle("child");
+    expect(limiter.admit()).toEqual(["later"]);
+  });
+
+  it("cancelReacquire resolves the waiter without granting a slot", async () => {
+    const limiter = new ConcurrencyLimiter(() => 1);
+    void limiter.schedule("owner");
+    void limiter.schedule("child");
+    void limiter.schedule("later");
+    limiter.admit();
+    limiter.suspend("owner");
+    limiter.admit();
+    const reacquired = limiter.reacquire("owner");
+
+    limiter.cancelReacquire("owner");
+    await reacquired;
+    limiter.settle("child");
+    expect(limiter.admit()).toEqual(["later"]);
+
+    // Still suspended: settling it must not free the slot "later" holds.
+    limiter.settle("owner");
+    expect(limiter.admit()).toEqual([]);
+  });
+
   it("rejects duplicate IDs rather than conflating settlement state", () => {
     const limiter = new ConcurrencyLimiter(() => 1);
     void limiter.schedule("child");

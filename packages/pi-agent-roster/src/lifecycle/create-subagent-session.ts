@@ -14,7 +14,11 @@
 
 import { dirname } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { AgentSession, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  SettingsManager,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import { type AgentConfigLookup, BUILTIN_TOOL_NAMES } from "../config/agent-types.ts";
 import {
   resolvePermittedToolNames,
@@ -40,7 +44,9 @@ import { SubagentSession } from "./subagent-session.ts";
  * must NOT inherit. Passed to the SDK as a denylist, which it applies whenever
  * it rebuilds the child's tool registry — including the rebuild triggered by a
  * child extension registering a tool of its own. Filtering the active set once
- * after `bindExtensions` would be undone by that rebuild (#725).
+ * after `bindExtensions` would be undone by that rebuild (#725). A child that
+ * may delegate receives parent-scoped replacements through `customTools`
+ * instead, so only the names it was not given stay excluded.
  */
 const EXCLUDED_TOOL_NAMES = ["subagent", "get_subagent_result", "steer_subagent"];
 
@@ -87,6 +93,8 @@ export interface CreateSessionOptions {
   tools: string[];
   /** Denylist applied after `tools`, on every tool-registry rebuild. */
   excludeTools?: string[] | undefined;
+  /** Tools supplied by the parent; they replace same-named extension tools. */
+  customTools?: ToolDefinition[] | undefined;
   resourceLoader: ResourceLoaderLike;
   thinkingLevel?: ThinkingLevel | undefined;
 }
@@ -160,6 +168,8 @@ export interface CreateSubagentSessionParams {
   invocation?: AgentInvocation | undefined;
   /** Existing child transcript to reconstruct; never a parent transcript. */
   resumeTranscriptPath?: string | undefined;
+  /** Parent-scoped delegation tools for a child allowed to spawn its own children. */
+  delegationTools?: ToolDefinition[] | undefined;
 }
 
 /**
@@ -209,12 +219,22 @@ export async function createSubagentSession(
 
   // Ambient prompt fragments remain isolated. Context discovery is independently
   // controlled by the profile and is appended by Pi's custom prompt builder.
+  const delegationTools = params.delegationTools ?? [];
+  const delegated = new Set(delegationTools.map((tool) => tool.name));
   let enabledToolNames: string[] | undefined;
   let loader: ResourceLoaderLike;
   const assemblePrompt = (): string => {
     const availableToolNames = getAvailableToolNames(loader);
+    // Delegation tools are always nameable in `permission`, whether or not the
+    // child ends up receiving them.
+    for (const name of EXCLUDED_TOOL_NAMES) {
+      if (!availableToolNames.includes(name)) availableToolNames.push(name);
+    }
     validatePermissionTools(type, availableToolNames, cfg.agentConfig);
-    enabledToolNames = resolvePermittedToolNames(availableToolNames, cfg.agentConfig.permission);
+    enabledToolNames = resolvePermittedToolNames(
+      availableToolNames,
+      cfg.agentConfig.permission,
+    ).filter((name) => delegated.has(name) || !EXCLUDED_TOOL_NAMES.includes(name));
     const prompt = deps.io.assemblerIO.buildAgentPrompt(
       cfg.agentConfig,
       cfg.effectiveCwd,
@@ -265,7 +285,8 @@ export async function createSubagentSession(
     modelRegistry: params.modelRegistry,
     model: cfg.model,
     tools: permittedToolNames,
-    excludeTools: EXCLUDED_TOOL_NAMES,
+    excludeTools: EXCLUDED_TOOL_NAMES.filter((name) => !delegated.has(name)),
+    ...(delegationTools.length ? { customTools: delegationTools } : {}),
     resourceLoader: loader,
     thinkingLevel: cfg.thinkingLevel,
   });

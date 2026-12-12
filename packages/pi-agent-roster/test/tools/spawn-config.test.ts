@@ -201,7 +201,7 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
 
   it("falls back to the primary resolution when the child lacks the propagated stack", () => {
     const childModel = makeModel({ provider: "anthropic", id: "child", reasoning: true });
-    const primaryModel = makeModel({ provider: "openai", id: "primary-open" });
+    const primaryModel = makeModel({ provider: "openai", id: "primary-open", reasoning: true });
     const config = makeAgentConfig({
       id: "worker",
       name: "worker",
@@ -262,13 +262,9 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
     });
   });
 
-  it("rejects child stack/model/thinking overrides while a primary stack is propagated", () => {
+  it("rejects child stack and model overrides while a primary stack is propagated", () => {
     const primaryModel = makeModel({ provider: "openai", id: "primary-open" });
-    for (const override of [
-      { stack: "other" },
-      { model: "anthropic/other" },
-      { thinking: "low" },
-    ]) {
+    for (const override of [{ stack: "other" }, { model: "anthropic/other" }]) {
       const result = resolveSpawnConfig(
         { subagent_type: "general-purpose", task: "test", ...override },
         testRegistry,
@@ -283,10 +279,115 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
         },
       );
       expect(result).toEqual({
-        error:
-          "stack, model, and thinking cannot override the active primary agent's propagated stack.",
+        error: "stack and model cannot override the active primary agent's propagated stack.",
       });
     }
+  });
+
+  describe("per-spawn thinking", () => {
+    const reasoningModel = makeModel({ provider: "openai", id: "primary-open", reasoning: true });
+    const childModel = makeModel({ provider: "anthropic", id: "child", reasoning: true });
+    const modelInfo = {
+      parentModel: reasoningModel,
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          [childModel, reasoningModel].find(
+            (model) => model.provider === provider && model.id === id,
+          ),
+        getAll: () => [childModel, reasoningModel],
+        getAvailable: () => [childModel, reasoningModel],
+      },
+    };
+    const propagatedStack = {
+      stack: "open",
+      fallbackModel: reasoningModel,
+      fallbackThinking: "high" as const,
+    };
+
+    function registryWith(overrides: Partial<AgentConfig>) {
+      const config = makeAgentConfig({ id: "worker", name: "worker", ...overrides });
+      return new AgentTypeRegistry(() => new Map([["worker", config]]));
+    }
+
+    function resolve(
+      registry: AgentTypeRegistry,
+      params: Record<string, unknown>,
+      options: Parameters<typeof resolveSpawnConfig>[4] = { propagatedStack },
+    ) {
+      return resolveSpawnConfig(
+        { subagent_type: "worker", task: "test", ...params },
+        registry,
+        modelInfo,
+        defaultSettings,
+        options,
+      );
+    }
+
+    it("lets the caller pick thinking under a propagated stack, with or without a child stack", () => {
+      const fallback = resolve(registryWith({}), { thinking: "low" });
+      if ("error" in fallback) throw new Error(fallback.error);
+      expect(fallback.execution.agentInvocation).toMatchObject({
+        stack: "open",
+        modelName: "openai/primary-open",
+        thinking: "low",
+      });
+
+      const childStack = resolve(
+        registryWith({
+          stacks: new Map([["open", { model: "anthropic/child", thinking: "high" }]]),
+        }),
+        { thinking: "minimal" },
+      );
+      if ("error" in childStack) throw new Error(childStack.error);
+      expect(childStack.execution.agentInvocation).toMatchObject({
+        stack: "open",
+        modelName: "anthropic/child",
+        thinking: "minimal",
+      });
+    });
+
+    it("rejects a requested level outside allowed_thinking on both resolution paths", () => {
+      const registry = registryWith({ allowedThinking: ["low", "high"] });
+      const message =
+        'Agent "worker" does not allow thinking "medium". Allowed thinking levels: low, high.';
+      expect(resolve(registry, { thinking: "medium" })).toEqual({ error: message });
+      expect(resolve(registry, { thinking: "medium" }, {})).toEqual({ error: message });
+    });
+
+    it("snaps an inherited level to the nearest allowed level, preferring lower", () => {
+      const lower = resolve(registryWith({ allowedThinking: ["low", "xhigh"] }), {});
+      if ("error" in lower) throw new Error(lower.error);
+      expect(lower.execution.thinking).toBe("low");
+
+      const lowest = resolve(
+        registryWith({ allowedThinking: ["medium", "high"] }),
+        {},
+        {
+          propagatedStack: { ...propagatedStack, fallbackThinking: "minimal" },
+        },
+      );
+      if ("error" in lowest) throw new Error(lowest.error);
+      expect(lowest.execution.thinking).toBe("medium");
+
+      const unset = resolve(registryWith({ allowedThinking: ["low", "high"] }), {}, {});
+      if ("error" in unset) throw new Error(unset.error);
+      expect(unset.execution.thinking).toBe("low");
+    });
+
+    it("rejects an allowlist the resolved model cannot satisfy", () => {
+      const plain = makeModel({ provider: "openai", id: "plain" });
+      const result = resolve(
+        registryWith({ allowedThinking: ["high"] }),
+        {},
+        {
+          propagatedStack: { stack: "open", fallbackModel: plain },
+        },
+      );
+      expect(result).toEqual({
+        error:
+          'Agent "worker" allows thinking levels high, but model openai/plain supports none of them.',
+      });
+    });
   });
 
   it("inherits parent model when no model specified", () => {

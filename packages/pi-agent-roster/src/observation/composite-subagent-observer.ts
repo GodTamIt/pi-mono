@@ -45,6 +45,10 @@ export class CompositeSubagentObserver implements SubagentManagerObserver {
     this.dispatch((o) => o.onSubagentCompacted(record, info), "onSubagentCompacted");
   }
 
+  onSubagentChanged(record: Subagent): void {
+    this.dispatch((o) => o.onSubagentChanged?.(record), "onSubagentChanged");
+  }
+
   private dispatch(call: (o: SubagentManagerObserver) => void, label: string): void {
     for (const o of this.delegates) {
       try {

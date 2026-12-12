@@ -83,26 +83,37 @@ export interface TypeListRegistry extends AgentConfigLookup {
   getUserAgentNames(): string[];
 }
 
+/** What the type list says about each agent beyond its description. */
+export interface TypeListOptions {
+  /** Mark agents that may delegate; omit when the caller's children cannot. */
+  showDelegation?: boolean;
+}
+
 /**
  * Build the full agent-type list text for the Agent tool description.
  * Extracted from index.ts so it can be called inside createAgentTool.
  */
-export function buildTypeListText(registry: TypeListRegistry, agentDir: string): string {
+export function buildTypeListText(
+  registry: TypeListRegistry,
+  agentDir: string,
+  options: TypeListOptions = {},
+): string {
   const defaultNames = registry
     .getDefaultAgentNames()
     .filter((name) => isSubagentAgent(registry, name));
   const userNames = registry.getUserAgentNames().filter((name) => isSubagentAgent(registry, name));
 
-  const defaultDescs = defaultNames.map((name) => {
+  const describe = (name: string, showModel: boolean) => {
     const cfg = registry.resolveAgentConfig(name);
-    const modelSuffix = cfg.model ? ` (${getModelLabelFromConfig(cfg.model)})` : "";
-    return `- ${name}: ${cfg.description}${modelSuffix}`;
-  });
-
-  const customDescs = userNames.map((name) => {
-    const cfg = registry.resolveAgentConfig(name);
-    return `- ${name}: ${cfg.description}`;
-  });
+    const notes = [
+      ...(showModel && cfg.model ? [getModelLabelFromConfig(cfg.model)] : []),
+      ...(cfg.allowedThinking ? [`thinking: ${cfg.allowedThinking.join(", ")}`] : []),
+      ...(options.showDelegation && (cfg.maxDepth ?? 0) > 0 ? ["can delegate"] : []),
+    ];
+    return `- ${name}: ${cfg.description}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+  };
+  const defaultDescs = defaultNames.map((name) => describe(name, true));
+  const customDescs = userNames.map((name) => describe(name, false));
 
   return [
     ...(defaultDescs.length > 0 ? ["Default agents:", ...defaultDescs] : []),

@@ -2,10 +2,15 @@ import { getMarkdownTheme, initTheme } from "@earendil-works/pi-coding-agent";
 import { type Component, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
-import type { SessionMessage } from "../../src/types.ts";
+import type { AgentConfig, SessionMessage, ThinkingLevel } from "../../src/types.ts";
 import type { TranscriptSource, TranscriptStats } from "../../src/ui/session-navigation.ts";
-import { SessionNavigatorHandler, TranscriptOverlay } from "../../src/ui/session-navigator.ts";
+import {
+  SessionNavigatorHandler,
+  TranscriptOverlay,
+  type TranscriptOverlayOptions,
+} from "../../src/ui/session-navigator.ts";
 import { makeNavigable } from "../helpers/make-navigable.ts";
+import { TEST_AGENTS } from "../helpers/test-agents.ts";
 import { fakeSource, mockTui } from "../helpers/transcript-fixtures.ts";
 
 const registry = new AgentTypeRegistry(() => new Map());
@@ -19,6 +24,26 @@ function ansiTheme() {
     fg: (_color: string, text: string) => text,
     bold: (text: string) => text,
   };
+}
+
+/** Indices of the two full-width `├───┤` dividers around the viewport. */
+function dividerIndices(lines: readonly string[]): number[] {
+  return lines.flatMap((line, index) => (line.startsWith("├") ? [index] : []));
+}
+
+/** The wide header row for `label`, without its border and label column. */
+function headerRow(lines: readonly string[], label: string): string {
+  const prefix = `│ ${label.padEnd(10)}`;
+  const line = lines.find((candidate) => candidate.startsWith(prefix));
+  if (!line) throw new Error(`header row ${label} missing`);
+  return line.slice(prefix.length, -1).trimEnd();
+}
+
+/** Rows between the closing divider and the bottom border. */
+function footerRows(lines: readonly string[]): string[] {
+  const closing = dividerIndices(lines).at(-1);
+  if (closing === undefined) throw new Error("closing divider missing");
+  return lines.slice(closing + 1, -1).map((line) => line.slice(2, -1).trimEnd());
 }
 
 function makeStats(overrides: Partial<TranscriptStats> = {}): TranscriptStats {
@@ -44,11 +69,12 @@ function makeOverlay(
     done?: (r: undefined) => void;
     tui?: TUI;
     stats?: () => TranscriptStats;
+    theme?: TranscriptOverlayOptions["theme"];
   } = {},
 ) {
   return new TranscriptOverlay({
     tui: opts.tui ?? mockTui(),
-    theme: ansiTheme(),
+    theme: opts.theme ?? ansiTheme(),
     source: opts.source ?? fakeSource(),
     session: {
       key: "live:child-1",
@@ -213,15 +239,14 @@ describe("TranscriptOverlay", () => {
       .join("\n");
 
     expect(output).toMatchInlineSnapshot(`
-      "╭──────────────────────────────────────╮
-      │ Agent · running                      │
-      │ ID child-1 · live session            │
+      "╭─ ● Agent running ───── live session ─╮
       │ Unicode task 設計 🚀                 │
-      │ ──────────────────────────────────── │
+      │ ID child-1 · live session            │
+      ├──────────────────────────────────────┤
       │                                      │
       │                                      │
       │                                      │
-      │ ──────────────────────────────────── │
+      ├──────────────────────────────────────┤
       │ 0 lines · 100%                       │
       │ ↑↓/jk scroll · q close               │
       ╰──────────────────────────────────────╯"
@@ -240,13 +265,10 @@ describe("TranscriptOverlay", () => {
     expect(lines.every((line) => visibleWidth(line) <= 6)).toBe(true);
     expect(lines.every((line) => !line.includes("\u001b"))).toBe(true);
     expect(lines.length).toBeLessThanOrEqual(13);
-    const dividers = lines
-      .map((line, index) => ({ line, index }))
-      .filter(({ line }) => line.startsWith("│ ") && line.includes("──"));
+    const dividers = dividerIndices(lines);
     expect(dividers).toHaveLength(2);
-    const [beforeViewport, afterViewport] = dividers;
-    if (!beforeViewport || !afterViewport) throw new Error("viewport dividers missing");
-    expect(afterViewport.index - beforeViewport.index - 1).toBe(3);
+    const [beforeViewport = 0, afterViewport = 0] = dividers;
+    expect(afterViewport - beforeViewport - 1).toBe(3);
   });
 
   it("caps a long narrow header instead of allowing it to consume the viewport", () => {
@@ -270,9 +292,13 @@ describe("TranscriptOverlay", () => {
     });
 
     const lines = overlay.render(24);
-    expect(lines).toHaveLength(13);
+    const [beforeViewport = 0, afterViewport = 0] = dividerIndices(lines);
+    // One description line plus at most two identity lines sit under the top border.
+    expect(beforeViewport - 1).toBeLessThanOrEqual(3);
+    expect(afterViewport - beforeViewport - 1).toBe(3);
+    expect(lines.length).toBeLessThanOrEqual(13);
     expect(lines.every((line) => visibleWidth(line) <= 24)).toBe(true);
-    expect(lines.join("\n")).toContain("…");
+    expect(lines.slice(1, beforeViewport).join("\n")).toContain("…");
   });
 
   it("refreshes its content when the source changes", () => {
@@ -295,33 +321,39 @@ describe("TranscriptOverlay", () => {
 
 describe("TranscriptOverlay stats header", () => {
   it("shows context occupancy, run facts, and lifetime usage when wide", () => {
-    const text = makeOverlay({ stats: () => makeStats() })
-      .render(140)
-      .join("\n");
-    expect(text).toContain("context: 45.2k / 200.0k tokens");
-    expect(text).toContain("22.6%");
-    expect(text).toContain("█".repeat(5));
-    expect(text).toContain("free: 154.8k");
-    expect(text).toContain("compactions: 1");
-    expect(text).toContain("model: anthropic/claude-opus (high)");
-    expect(text).toContain("stack: deep");
-    expect(text).toContain("turns: 4/∞");
-    expect(text).toContain("tools: 12");
-    expect(text).toContain("tokens: 120.0k in");
-    expect(text).toContain("158.4k total");
+    const lines = makeOverlay({ stats: () => makeStats() }).render(140);
+    expect(lines[1]).toContain("Unicode task 設計 🚀");
+    expect(headerRow(lines, "Session")).toBe("ID child-1");
+    expect(headerRow(lines, "Model")).toBe("anthropic/claude-opus · stack deep");
+    expect(headerRow(lines, "Context")).toBe(
+      `${"█".repeat(5)}${"░".repeat(15)} 22.6% · 45.2k / 200.0k tokens · 154.8k free · 1 compaction`,
+    );
+    expect(headerRow(lines, "Run")).toBe("turn 4/∞ · 12 tool uses · 65.0s (running)");
+    expect(headerRow(lines, "Tokens")).toBe(
+      "120.0k in · 8.4k out · 30.0k cache write · 158.4k total",
+    );
+
+    const fresh = makeOverlay({
+      stats: () => makeStats({ compactionCount: 0, maxTurns: 30 }),
+    }).render(140);
+    expect(headerRow(fresh, "Context")).not.toContain("compaction");
+    expect(headerRow(fresh, "Run")).toContain("turn 4/30");
   });
 
   it("re-reads stats on every render so live status and context update", () => {
     let stats = makeStats();
     const overlay = makeOverlay({ stats: () => stats });
-    expect(overlay.render(140).join("\n")).toContain("Agent · running");
+    const before = overlay.render(140);
+    expect(before[0]).toContain("● Agent running");
+    expect(headerRow(before, "Context")).toContain("22.6%");
     stats = makeStats({
       status: "completed",
       context: { tokens: 180_000, contextWindow: 200_000, percent: 90 },
     });
-    const text = overlay.render(140).join("\n");
-    expect(text).toContain("Agent · completed");
-    expect(text).toContain("90%");
+    const after = overlay.render(140);
+    expect(after[0]).toContain("✓ Agent completed");
+    expect(headerRow(after, "Context")).toContain("90% · 180.0k / 200.0k tokens");
+    expect(footerRows(after)[0]).toMatch(/^✓ completed · high thinking · ctx 90% · turn 4\/∞/);
   });
 
   it("colors the fill by threshold", () => {
@@ -351,17 +383,13 @@ describe("TranscriptOverlay stats header", () => {
   it("labels unknown tokens and a released session without inventing numbers", () => {
     const unknown = makeOverlay({
       stats: () => makeStats({ context: { tokens: null, contextWindow: 200_000, percent: null } }),
-    })
-      .render(140)
-      .join("\n");
-    expect(unknown).toContain("context: ? / 200.0k tokens");
-    expect(unknown).not.toContain("free:");
+    }).render(140);
+    expect(headerRow(unknown, "Context")).toBe("? / 200.0k tokens · 1 compaction");
+    expect(footerRows(unknown)[0]).not.toContain("ctx");
 
-    const released = makeOverlay({ stats: () => makeStats({ context: null }) })
-      .render(140)
-      .join("\n");
-    expect(released).toContain("context: unavailable");
-    expect(released).toContain("tokens: 120.0k in");
+    const released = makeOverlay({ stats: () => makeStats({ context: null }) }).render(140);
+    expect(headerRow(released, "Context")).toBe("unavailable after release · 1 compaction");
+    expect(headerRow(released, "Tokens")).toContain("120.0k in");
   });
 
   it.each([24, 40, 60, 80, 120, 200])("keeps the stats header within %i columns", (width) => {
@@ -372,12 +400,16 @@ describe("TranscriptOverlay stats header", () => {
 
   it("bounds the narrow stats header so the viewport keeps its minimum", () => {
     const lines = makeOverlay({ tui: mockTui(14, 40), stats: () => makeStats() }).render(40);
-    const dividers = lines
-      .map((line, index) => ({ line, index }))
-      .filter(({ line }) => line.startsWith("│ ") && line.includes("────"));
-    const [beforeViewport, afterViewport] = dividers;
-    if (!beforeViewport || !afterViewport) throw new Error("viewport dividers missing");
-    expect(afterViewport.index - beforeViewport.index - 1).toBeGreaterThanOrEqual(3);
+    const [beforeViewport = 0, afterViewport = 0] = dividerIndices(lines);
+    expect(afterViewport - beforeViewport - 1).toBeGreaterThanOrEqual(3);
+    // Narrow panes keep only the rows that change during a run, one line each.
+    const header = lines.slice(1, beforeViewport).map((line) => line.slice(2, -1).trimEnd());
+    expect(header).toEqual([
+      "Unicode task 設計 🚀",
+      "thinking high",
+      "context 22.6%",
+      "run turn 4/∞ · 12 tool uses",
+    ]);
   });
 
   it("falls back to identity-only chrome when the stats reader throws", () => {
@@ -385,12 +417,102 @@ describe("TranscriptOverlay stats header", () => {
       stats: () => {
         throw new Error("record disposed");
       },
-    })
-      .render(80)
-      .join("\n");
-    expect(text).toContain("Agent · running");
-    expect(text).not.toContain("context:");
+    }).render(80);
+    expect(text[0]).toContain("● Agent running");
+    const [beforeViewport = 0] = dividerIndices(text);
+    expect(text.slice(1, beforeViewport).map((line) => line.slice(2, -1).trimEnd())).toEqual([
+      "Unicode task 設計 🚀",
+      "ID child-1",
+    ]);
+    expect(footerRows(text)[0]).toMatch(/^\d+ lines · 100%/);
   });
+});
+
+describe("TranscriptOverlay thinking and status", () => {
+  it("gauges the level over the model's levels and shows the model and agent ranges", () => {
+    const lines = makeOverlay({
+      stats: () =>
+        makeStats({
+          thinkingLevels: ["low", "medium", "high", "xhigh"],
+          allowedThinking: ["low", "high"],
+        }),
+    }).render(140);
+    expect(headerRow(lines, "Thinking")).toBe(
+      "▰▰▰▱ high · model range low–xhigh · allowed low, high",
+    );
+
+    const single = makeOverlay({
+      stats: () => makeStats({ thinkingLevels: ["high"] }),
+    }).render(140);
+    expect(headerRow(single, "Thinking")).toBe("▰ high · model supports high");
+
+    const narrow = makeOverlay({
+      tui: mockTui(40, 50),
+      stats: () => makeStats({ thinkingLevels: ["low", "high"], allowedThinking: ["low", "high"] }),
+    }).render(50);
+    const text = narrow.join("\n");
+    expect(text).toContain("thinking high · allowed low, high");
+    expect(text).not.toContain("▰");
+    expect(text).not.toContain("model range");
+  });
+
+  it("paints the border with the child's thinking color when the theme provides one", () => {
+    const fg = vi.fn((_color: string, text: string) => text);
+    const getThinkingBorderColor = vi.fn(
+      (level: ThinkingLevel) => (text: string) => `\u001b[3${level.length}m${text}\u001b[39m`,
+    );
+    const theme = { fg, bold: (text: string) => text, getThinkingBorderColor };
+    const lines = makeOverlay({ theme, stats: () => makeStats({ thinking: "high" }) }).render(80);
+    expect(getThinkingBorderColor).toHaveBeenCalledWith("high");
+    expect(getThinkingBorderColor.mock.calls.every(([level]) => level === "high")).toBe(true);
+    expect(lines[0]?.startsWith("\u001b[34m╭─\u001b[39m")).toBe(true);
+    expect(lines.at(-1)).toBe(`\u001b[34m╰${"─".repeat(78)}╯\u001b[39m`);
+    expect(fg).not.toHaveBeenCalledWith("border", expect.anything());
+    expect(lines.every((line) => visibleWidth(line) <= 80)).toBe(true);
+
+    // Without stats there is no level to borrow, so the plain border color applies.
+    getThinkingBorderColor.mockClear();
+    makeOverlay({ theme }).render(80);
+    expect(getThinkingBorderColor).not.toHaveBeenCalled();
+    expect(fg).toHaveBeenCalledWith("border", "╭─");
+  });
+
+  it("falls back to the theme's border color when it has no thinking colors", () => {
+    const fg = vi.fn((_color: string, text: string) => text);
+    makeOverlay({ theme: { fg, bold: (text: string) => text }, stats: () => makeStats() }).render(
+      80,
+    );
+    expect(fg).toHaveBeenCalledWith("border", "╭─");
+    expect(fg).toHaveBeenCalledWith("border", `╰${"─".repeat(78)}╯`);
+  });
+
+  it("puts the full status strip beside the scroll position when it fits", () => {
+    const footer = footerRows(makeOverlay({ stats: () => makeStats() }).render(140));
+    expect(footer).toHaveLength(1);
+    expect(footer[0]).toMatch(
+      /^● running · high thinking · ctx 22\.6% · turn 4\/∞ +\d+ lines · 100% {3}↑↓\/jk/,
+    );
+  });
+
+  it("falls back to the compact strip on its own row when narrow", () => {
+    const footer = footerRows(
+      makeOverlay({ tui: mockTui(40, 40), stats: () => makeStats() }).render(40),
+    );
+    expect(footer[0]).toBe("● running · high · 22.6%");
+    expect(footer.slice(1).join(" ")).toMatch(/\d+ lines · 100%.*q close/);
+  });
+
+  it.each([24, 30, 40, 50, 64, 90, 120, 160, 200])(
+    "keeps the status footer within %i columns",
+    (width) => {
+      const lines = makeOverlay({
+        tui: mockTui(40, width),
+        stats: () => makeStats({ maxTurns: 30, thinking: "xhigh" }),
+      }).render(width);
+      expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+      expect(footerRows(lines)[0]).toContain("● running");
+    },
+  );
 });
 
 describe("SessionNavigatorHandler", () => {
@@ -501,9 +623,66 @@ describe("SessionNavigatorHandler", () => {
     expect(record.getToolDefinition).not.toHaveBeenCalled();
     // Invoke the captured component factory and render to confirm it is sourced from the picked record.
     expect(renderCapturedOverlay(ui).some((l) => l.includes("picked agent reply"))).toBe(true);
-    const overlay = renderCapturedOverlay(ui).join("\n");
-    expect(overlay).toContain("context: 1.0k / 10.0k tokens");
-    expect(overlay).toContain("compactions: 2");
+    const overlay = renderCapturedOverlay(ui, 120);
+    expect(headerRow(overlay, "Context")).toMatch(
+      / 10% · 1\.0k \/ 10\.0k tokens · .* 2 compactions$/,
+    );
+  });
+
+  function thinkingRegistry(allowedThinking: readonly ThinkingLevel[]) {
+    const base = TEST_AGENTS.get("general-purpose");
+    if (!base) throw new Error("general-purpose fixture missing");
+    const config: AgentConfig = { ...base, allowedThinking };
+    return new AgentTypeRegistry(() => new Map([["general-purpose", config]]));
+  }
+
+  const thinkingRecord = () =>
+    makeNavigable({
+      invocation: { modelName: "anthropic/claude-opus", thinking: "medium" },
+      getContextUsage: () => ({ tokens: 1_000, contextWindow: 10_000, percent: 10 }),
+    });
+
+  it("passes the model's thinking levels and the agent's allowed range to the overlay", async () => {
+    const thinkingLevels = vi.fn((): readonly ThinkingLevel[] => ["low", "medium", "high"]);
+    const ui = makeUI("live:agent-1");
+    await new SessionNavigatorHandler().handle({
+      ui,
+      mode: "tui",
+      hasUI: true,
+      agents: [thinkingRecord()],
+      registry: thinkingRegistry(["low", "medium"]),
+      cwd: "/test/cwd",
+      readFile: noReadFile,
+      thinkingLevels,
+    });
+
+    expect(thinkingLevels).toHaveBeenCalledWith("anthropic/claude-opus");
+    const overlay = renderCapturedOverlay(ui, 120);
+    expect(headerRow(overlay, "Thinking")).toBe(
+      "▰▰▱ medium · model range low–high · allowed low, medium",
+    );
+    // Read once at open, not on every frame.
+    renderCapturedOverlay(ui, 120);
+    expect(thinkingLevels).toHaveBeenCalledOnce();
+  });
+
+  it("opens the overlay without model levels when the lookup throws", async () => {
+    const ui = makeUI("live:agent-1");
+    await new SessionNavigatorHandler().handle({
+      ui,
+      mode: "tui",
+      hasUI: true,
+      agents: [thinkingRecord()],
+      registry: thinkingRegistry(["medium"]),
+      cwd: "/test/cwd",
+      readFile: noReadFile,
+      thinkingLevels: () => {
+        throw new Error("model registry unavailable");
+      },
+    });
+
+    expect(ui.custom).toHaveBeenCalledTimes(2);
+    expect(headerRow(renderCapturedOverlay(ui, 120), "Thinking")).toBe("medium · allowed medium");
   });
 
   it("selects duplicate display labels by stable child key", async () => {

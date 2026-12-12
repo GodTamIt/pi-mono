@@ -1,6 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { type DelegationScope, topLevelScope } from "../delegation/scope.ts";
 import type { SteerOutcome, Subagent } from "../types.ts";
 import { formatContextPercent, sanitizeTerminalText, type Theme } from "../ui/display.ts";
 import { formatLifetimeTokens, textResult } from "./helpers.ts";
@@ -24,6 +25,7 @@ export class SteerTool {
   constructor(
     private readonly manager: SteerToolManager,
     private readonly events: SteerToolEvents,
+    private readonly scope: DelegationScope = topLevelScope({}),
   ) {}
 
   async execute(
@@ -36,7 +38,7 @@ export class SteerTool {
     const steering = params.steering?.trim();
     if (!steering) return textResult("steering must be a non-empty string");
     const record = this.manager.getRecord(params.agent_id);
-    if (!record) {
+    if (!record || !this.scope.canAccess(record)) {
       return textResult(
         `Agent not found: "${params.agent_id}". Records are cleared at session start/switch, so it may be from a previous session.`,
       );

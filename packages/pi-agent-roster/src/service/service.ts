@@ -22,6 +22,10 @@ export type {
 export interface SubagentRecord {
   id: string;
   parentSessionId?: string | undefined;
+  /** The agent that spawned this one; absent when the top-level session did. */
+  parentAgentId?: string | undefined;
+  /** 1 for the top-level session's children, 2 for theirs, and so on. */
+  depth: number;
   type: string;
   description: string;
   task: string;
@@ -50,6 +54,7 @@ export interface SpawnRequest {
   task: string;
   description?: string | undefined;
   stack?: string | undefined;
+  thinking?: ThinkingLevel | undefined;
   maxTurns?: number | undefined;
   graceTurns?: number | undefined;
   foreground?: boolean | undefined;
@@ -60,6 +65,7 @@ export interface ResumeRequest {
   id: string;
   task: string;
   stack?: string | undefined;
+  thinking?: ThinkingLevel | undefined;
   maxTurns?: number | undefined;
   graceTurns?: number | undefined;
   signal?: AbortSignal | undefined;

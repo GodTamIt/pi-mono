@@ -35,6 +35,8 @@ describe("SubagentEventsObserver", () => {
         id: "agent-1",
         type: "general-purpose",
         description: "do work",
+        parentAgentId: undefined,
+        depth: 1,
       });
     });
 
@@ -110,6 +112,8 @@ describe("SubagentEventsObserver", () => {
       expect(appendEntry).toHaveBeenCalledExactlyOnceWith("subagents:record", {
         id: "agent-2",
         parentSessionId: undefined,
+        parentAgentId: undefined,
+        depth: 1,
         childSessionId: undefined,
         toolCallId: "tool-2",
         type: "Explore",
@@ -143,6 +147,26 @@ describe("SubagentEventsObserver", () => {
       observer.onSubagentCompleted(record);
 
       expect(notifications.sendCompletion).toHaveBeenCalledExactlyOnceWith(record);
+    });
+
+    it("emits and persists a nested agent's completion with its owner and depth", () => {
+      const { observer, emit, appendEntry } = makeObserver();
+      const record = createTestSubagent({
+        id: "nested-1",
+        status: "completed",
+        lineage: { ownerId: "owner-1", depth: 2, remainingDepth: 0 },
+      });
+
+      observer.onSubagentCompleted(record);
+
+      expect(emit).toHaveBeenCalledExactlyOnceWith(
+        "subagents:completed",
+        expect.objectContaining({ id: "nested-1", parentAgentId: "owner-1", depth: 2 }),
+      );
+      expect(appendEntry).toHaveBeenCalledExactlyOnceWith(
+        "subagents:record",
+        expect.objectContaining({ id: "nested-1", parentAgentId: "owner-1", depth: 2 }),
+      );
     });
 
     it("emits exactly once and appends exactly once per call", () => {
@@ -272,6 +296,8 @@ describe("SubagentEventsObserver", () => {
         id: "agent-4",
         type: "general-purpose",
         description: "bg task",
+        parentAgentId: undefined,
+        depth: 1,
         isBackground: true,
       });
     });

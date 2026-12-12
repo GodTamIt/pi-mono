@@ -43,6 +43,7 @@ function harness(
   agent = config(),
   flags: Record<string, string | undefined> = {},
   initialTools = ["read", "bash", ...MANAGED_SUBAGENT_TOOLS],
+  getMaxDepth?: () => number,
 ) {
   const child = config({
     id: "worker",
@@ -109,6 +110,7 @@ function harness(
     registry,
     stackOverrides: overrides,
     footerStatus,
+    getMaxDepth,
   });
   return {
     controller,
@@ -718,5 +720,56 @@ describe("PrimaryController", () => {
     ]);
     expect(h.notify).toHaveBeenCalledWith("thinking failed", "error");
     expect(h.setStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe("PrimaryController — delegation depth", () => {
+  const worker = (maxDepth?: number) =>
+    config({ id: "worker", name: "Worker", mode: "subagent", maxDepth });
+
+  it("refuses to spawn and hides the managed tools for a primary with max_depth 0", async () => {
+    const h = harness(config({ maxDepth: 0 }), { [PRIMARY_AGENT_FLAG]: "lead" });
+
+    await h.controller.handleSessionStart(h.ctx);
+
+    expect(h.controller.lineageFor(worker())).toBe(
+      'Primary agent "Lead" cannot spawn subagents: no delegation depth is left (max_depth or the maxDepth setting).',
+    );
+    expect(h.getActive()).toEqual(["read"]);
+  });
+
+  it("bounds a child's own delegation by its max_depth and the primary's", async () => {
+    const h = harness(
+      config({ maxDepth: 2 }),
+      { [PRIMARY_AGENT_FLAG]: "lead" },
+      undefined,
+      () => 3,
+    );
+
+    await h.controller.handleSessionStart(h.ctx);
+
+    expect(h.controller.lineageFor(worker())).toEqual({
+      depth: 1,
+      remainingDepth: 0,
+      propagatedStack: "default",
+    });
+    expect(h.controller.lineageFor(worker(5))).toEqual({
+      depth: 1,
+      remainingDepth: 1,
+      propagatedStack: "default",
+    });
+  });
+
+  it("lets Pi's default primary delegate as deep as the live maxDepth setting", async () => {
+    let maxDepth = 3;
+    const h = harness(config(), {}, undefined, () => maxDepth);
+
+    await h.controller.handleSessionStart(h.ctx);
+
+    expect(h.controller.lineageFor(worker(5))).toEqual({ depth: 1, remainingDepth: 2 });
+    maxDepth = 0;
+    expect(h.controller.lineageFor(worker(5))).toBe(
+      "Pi's default primary cannot spawn subagents: no delegation depth is left (max_depth or the maxDepth setting).",
+    );
   });
 });

@@ -9,6 +9,7 @@ import {
   getStatusNote,
   textResult,
 } from "../../src/tools/helpers.ts";
+import type { ThinkingLevel } from "../../src/types.ts";
 import type { AgentDetails } from "../../src/ui/display.ts";
 import { createTestSubagent } from "../helpers/make-subagent.ts";
 
@@ -22,6 +23,8 @@ function makeRegistry(opts: {
     enabled?: boolean;
     mode?: "primary" | "subagent" | "all";
     toolGuideline?: string;
+    allowedThinking?: readonly ThinkingLevel[];
+    maxDepth?: number;
   };
 }): TypeListRegistry {
   return {
@@ -118,6 +121,31 @@ describe("buildTypeListText", () => {
     });
     const result = buildTypeListText(registry, "/home/.pi");
     expect(result).toContain("- Explore: Fast explorer (claude-haiku-4-5)");
+  });
+
+  it("notes allowed thinking levels and, when asked, which agents can delegate", () => {
+    const registry = makeRegistry({
+      defaults: ["Explore"],
+      users: ["planner"],
+      resolve: (name) =>
+        name === "Explore"
+          ? { description: "Fast explorer", model: "anthropic/claude-haiku-4-5", maxDepth: 1 }
+          : {
+              description: "Plans work",
+              model: undefined,
+              allowedThinking: ["low", "high"],
+              maxDepth: 1,
+            },
+    });
+    expect(buildTypeListText(registry, "/home/.pi", { showDelegation: true })).toContain(
+      "- Explore: Fast explorer (claude-haiku-4-5; can delegate)",
+    );
+    expect(buildTypeListText(registry, "/home/.pi", { showDelegation: true })).toContain(
+      "- planner: Plans work (thinking: low, high; can delegate)",
+    );
+    const leafList = buildTypeListText(registry, "/home/.pi");
+    expect(leafList).toContain("- planner: Plans work (thinking: low, high)\n");
+    expect(leafList).not.toContain("can delegate");
   });
 
   it("includes agentDir in the trailing hint line", () => {

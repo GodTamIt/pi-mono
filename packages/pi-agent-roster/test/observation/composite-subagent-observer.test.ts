@@ -78,6 +78,19 @@ describe("CompositeSubagentObserver", () => {
       expect(b.onSubagentCompacted).toHaveBeenCalledExactlyOnceWith(record, COMPACTION);
     });
 
+    it("forwards onSubagentChanged to delegates that implement it", () => {
+      const a = { ...makeDelegate(), onSubagentChanged: vi.fn() };
+      const withoutHook = makeDelegate();
+      const b = { ...makeDelegate(), onSubagentChanged: vi.fn() };
+      const composite = new CompositeSubagentObserver([a, withoutHook, b]);
+      const record = createTestSubagent({ id: "agent-5" });
+
+      composite.onSubagentChanged(record);
+
+      expect(a.onSubagentChanged).toHaveBeenCalledExactlyOnceWith(record);
+      expect(b.onSubagentChanged).toHaveBeenCalledExactlyOnceWith(record);
+    });
+
     it("invokes delegates in registration order", () => {
       const calls: string[] = [];
       const a: SubagentManagerObserver = {

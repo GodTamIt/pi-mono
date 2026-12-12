@@ -8,6 +8,11 @@ import { type LayeredSettingsSource, loadLayeredSettings } from "./layered-setti
 export interface SubagentsSettings {
   maxConcurrent?: number | undefined;
   /**
+   * Deepest agent level allowed below the primary session. 1 lets only the
+   * primary delegate; each further level lets agents that opt in delegate too.
+   */
+  maxDepth?: number | undefined;
+  /**
    * Omission means unlimited. Legacy settings may use 0, which is normalized
    * to omission in memory and on the next project-settings write.
    */
@@ -38,6 +43,7 @@ export interface SubagentsSettings {
  */
 export interface SettingsSnapshot {
   maxConcurrent: number;
+  maxDepth: number;
   defaultMaxTurns?: number | undefined;
   graceTurns?: number | undefined;
   consumedSessionRetentionMinutes: number;
@@ -55,6 +61,7 @@ export interface SettingsSnapshot {
 export type SettingsEmit = (event: string, payload: unknown) => void;
 
 const DEFAULT_MAX_CONCURRENT = 4;
+const DEFAULT_MAX_DEPTH = 2;
 const DEFAULT_CONSUMED_RETENTION_MINUTES = 10;
 const DEFAULT_UNCONSUMED_RETENTION_MINUTES = 720;
 const DEFAULT_ABORT_ALL_ON_INTERRUPT = true;
@@ -67,6 +74,7 @@ export class SettingsManager {
   private _defaultMaxTurns: number | undefined = undefined;
   private _graceTurns: number | undefined = undefined;
   private _maxConcurrent: number = DEFAULT_MAX_CONCURRENT;
+  private _maxDepth: number = DEFAULT_MAX_DEPTH;
   private _consumedSessionRetentionMinutes: number = DEFAULT_CONSUMED_RETENTION_MINUTES;
   private _unconsumedSessionRetentionMinutes: number = DEFAULT_UNCONSUMED_RETENTION_MINUTES;
   private _abortAllOnInterrupt: boolean = DEFAULT_ABORT_ALL_ON_INTERRUPT;
@@ -123,6 +131,16 @@ export class SettingsManager {
     this._maxConcurrent = Math.max(1, n);
   }
 
+  // ── maxDepth: clamped to [1, MAX_DEPTH_CEILING] ──
+
+  get maxDepth(): number {
+    return this._maxDepth;
+  }
+
+  set maxDepth(n: number) {
+    this._maxDepth = Math.min(MAX_DEPTH_CEILING, Math.max(1, n));
+  }
+
   // ── retention windows: clamped to [1, RETENTION_MINUTES_CEILING] minutes ──
 
   get consumedSessionRetentionMinutes(): number {
@@ -165,6 +183,8 @@ export class SettingsManager {
     this._defaultMaxTurns = undefined;
     this._graceTurns = undefined;
     if (typeof settings.maxConcurrent === "number") this.maxConcurrent = settings.maxConcurrent;
+    this._maxDepth = DEFAULT_MAX_DEPTH;
+    if (typeof settings.maxDepth === "number") this.maxDepth = settings.maxDepth;
     if (typeof settings.defaultMaxTurns === "number")
       this.defaultMaxTurns = settings.defaultMaxTurns;
     if (typeof settings.graceTurns === "number") this.graceTurns = settings.graceTurns;
@@ -184,6 +204,7 @@ export class SettingsManager {
   snapshot(): SettingsSnapshot {
     const snapshot: SettingsSnapshot = {
       maxConcurrent: this._maxConcurrent,
+      maxDepth: this._maxDepth,
       consumedSessionRetentionMinutes: this._consumedSessionRetentionMinutes,
       unconsumedSessionRetentionMinutes: this._unconsumedSessionRetentionMinutes,
       abortAllOnInterrupt: this._abortAllOnInterrupt,
@@ -204,6 +225,12 @@ export class SettingsManager {
     this.maxConcurrent = n; // setter normalizes: max(1, n)
     this.onMaxConcurrentChanged?.();
     return this.saveAndNotify(`Max concurrency set to ${this.maxConcurrent}`);
+  }
+
+  /** Set maxDepth, persist, and return the toast. */
+  applyMaxDepth(n: number): { message: string; level: "info" | "warning" } {
+    this.maxDepth = n;
+    return this.saveAndNotify(`Max subagent depth set to ${this.maxDepth}`);
   }
 
   /** Set defaultMaxTurns, persist, and return the toast. */
@@ -267,6 +294,7 @@ export class SettingsManager {
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
 // that any realistic power-user setting passes through.
 const MAX_CONCURRENT_CEILING = 1024;
+const MAX_DEPTH_CEILING = 16;
 const MAX_TURNS_CEILING = 10_000;
 const GRACE_TURNS_CEILING = 1_000;
 // Retention windows: 1 minute floor, two-week ceiling (60 * 24 * 14).
@@ -291,6 +319,7 @@ function sanitize(raw: unknown, diagnose: (message: string) => void = () => {}):
   const out: SubagentsSettings = {};
   const known = new Set([
     "maxConcurrent",
+    "maxDepth",
     "defaultMaxTurns",
     "graceTurns",
     "consumedSessionRetentionMinutes",
@@ -308,6 +337,7 @@ function sanitize(raw: unknown, diagnose: (message: string) => void = () => {}):
     }
   }
   readInteger(r, out, "maxConcurrent", 1, MAX_CONCURRENT_CEILING, diagnose);
+  readInteger(r, out, "maxDepth", 1, MAX_DEPTH_CEILING, diagnose);
   readInteger(r, out, "defaultMaxTurns", 0, MAX_TURNS_CEILING, diagnose);
   readInteger(r, out, "graceTurns", 0, GRACE_TURNS_CEILING, diagnose);
   for (const key of [
@@ -347,7 +377,7 @@ function sanitize(raw: unknown, diagnose: (message: string) => void = () => {}):
   return out;
 }
 
-function readInteger<K extends "maxConcurrent" | "defaultMaxTurns" | "graceTurns">(
+function readInteger<K extends "maxConcurrent" | "maxDepth" | "defaultMaxTurns" | "graceTurns">(
   raw: Record<string, unknown>,
   out: SubagentsSettings,
   key: K,

@@ -1,3 +1,4 @@
+import type { SubagentLineage } from "../delegation/scope.ts";
 import type { ChildRuntimeBaseline } from "../lifecycle/child-runtime-baseline.ts";
 import type { AgentSpawnConfig } from "../lifecycle/subagent-manager.ts";
 import type { ParentSessionInfo, Subagent } from "../types.ts";
@@ -15,6 +16,7 @@ export interface BackgroundParams {
   config: ResolvedSpawnConfig;
   baseline: ChildRuntimeBaseline;
   parentSession: ParentSessionInfo;
+  lineage?: SubagentLineage | undefined;
   settings: { readonly maxConcurrent: number };
 }
 
@@ -29,6 +31,7 @@ export function spawnBackground(manager: BackgroundManagerDeps, params: Backgrou
   try {
     id = manager.spawn(params.baseline, identity.subagentType, execution.task, {
       parentSession: params.parentSession,
+      lineage: params.lineage,
       description: execution.description,
       model: execution.model,
       maxTurns: execution.effectiveMaxTurns,

@@ -11,7 +11,13 @@ import {
 import type { AgentConfigLookup } from "../config/agent-types.ts";
 import { isRunningStatus, type SubagentStatus } from "../lifecycle/subagent-state.ts";
 import type { ContextUsageSnapshot, LifetimeUsage } from "../lifecycle/usage.ts";
-import type { AgentInvocation, AgentSessionEvent, SessionMessage, SubagentType } from "../types.ts";
+import type {
+  AgentInvocation,
+  AgentSessionEvent,
+  SessionMessage,
+  SubagentType,
+  ThinkingLevel,
+} from "../types.ts";
 import { formatDuration, getDisplayName } from "./display.ts";
 
 export interface NavigableSubagent {
@@ -31,6 +37,8 @@ export interface NavigableSubagent {
   readonly turnCount?: number | undefined;
   readonly maxTurns?: number | undefined;
   readonly invocation?: AgentInvocation | undefined;
+  /** The agent that spawned this one; absent when the top-level session did. */
+  readonly ownerId?: string | undefined;
   isSessionReady(): boolean;
   subscribeToUpdates(fn: (event: AgentSessionEvent) => void): (() => void) | undefined;
   getToolDefinition(name: string): ToolDefinition | undefined;
@@ -47,6 +55,10 @@ export interface TranscriptStats {
   readonly stack: string | undefined;
   readonly model: string | undefined;
   readonly thinking: string | undefined;
+  /** Thinking levels the child's model supports, lowest first, when known. */
+  readonly thinkingLevels?: readonly ThinkingLevel[] | undefined;
+  /** The agent definition's `allowed_thinking`, when it restricts callers. */
+  readonly allowedThinking?: readonly ThinkingLevel[] | undefined;
   /** Null once the child session is released; the snapshot has no live window. */
   readonly context: ContextUsageSnapshot | null;
   readonly compactionCount: number;
@@ -64,6 +76,8 @@ export interface NavigationIdentity {
   readonly toolUses: number;
   readonly sourceLabel: "live session" | "released snapshot";
   readonly outputFile?: string | undefined;
+  /** The agent that spawned this one; absent when the top-level session did. */
+  readonly parentId?: string | undefined;
 }
 
 export type NavigationEntry = NavigationIdentity &
@@ -228,5 +242,6 @@ function buildIdentity(
     duration: formatDuration(record.startedAt, record.completedAt),
     toolUses: record.toolUses,
     outputFile: record.outputFile,
+    ...(record.ownerId ? { parentId: record.ownerId } : {}),
   };
 }

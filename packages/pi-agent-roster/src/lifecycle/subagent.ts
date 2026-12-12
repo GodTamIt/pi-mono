@@ -9,6 +9,8 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { debugLog } from "../debug.ts";
+import { type SubagentLineage, TOP_LEVEL_CHILD_LINEAGE } from "../delegation/scope.ts";
+import { buildCompletionMessage } from "../observation/notification.ts";
 import { subscribeSubagentObserver } from "../observation/record-observer.ts";
 import type { RunConfig } from "../runtime.ts";
 import type { ModelRegistry } from "../session/model-resolver.ts";
@@ -23,7 +25,7 @@ import type {
 import type { ChildModelIdentity, ChildRuntimeBaseline } from "./child-runtime-baseline.ts";
 import type { CreateSubagentSessionParams } from "./create-subagent-session.ts";
 import { RunListeners } from "./run-listeners.ts";
-import type { SubagentSession, TurnLoopResult } from "./subagent-session.ts";
+import type { SubagentSession, TurnLoopResult, TurnRun } from "./subagent-session.ts";
 import { SubagentState, type SubagentStatus } from "./subagent-state.ts";
 import type { ContextUsageSnapshot, LifetimeUsage } from "./usage.ts";
 import type { WorkspaceProvider } from "./workspace.ts";
@@ -41,6 +43,8 @@ export interface SubagentLifecycleObserver {
   onResumeFinished?(agent: Subagent): void;
   /** Fires on compaction events during the run. */
   onCompacted?(agent: Subagent, info: CompactionInfo): void;
+  /** Fires when the agent starts or stops waiting on agents it spawned. */
+  onWaitingChanged?(agent: Subagent): void;
 }
 
 export type { SubagentStatus } from "./subagent-state.ts";
@@ -83,6 +87,14 @@ export interface AdmittedSubagentRuntime {
   runConfig?: RunConfig | undefined;
   workspaceProvider?: WorkspaceProvider | undefined;
   signal?: AbortSignal | undefined;
+  /** Parent-scoped delegation tools for this child, when it may spawn its own children. */
+  delegationTools?: ((agent: Subagent) => ToolDefinition[] | undefined) | undefined;
+  /** Active background children this agent spawned; its run waits for them before settling. */
+  activeChildren?: ((agent: Subagent) => readonly Subagent[]) | undefined;
+  /** Run a wait, which ends once one of `awaiting` settles, with this agent's slot released. */
+  whileBlocked?:
+    | (<T>(agent: Subagent, wait: () => Promise<T>, awaiting: readonly Subagent[]) => Promise<T>)
+    | undefined;
 }
 
 export interface SubagentInit {
@@ -95,6 +107,9 @@ export interface SubagentInit {
   /** Execution machinery — always supplied; construct-complete, no test fallbacks. */
   execution: SubagentExecution;
 
+  /** Position in the delegation tree. Defaults to a direct child of the top-level session. */
+  lineage?: SubagentLineage | undefined;
+
   /** Lifecycle status and metrics. Defaults to a fresh queued state. */
   state?: SubagentState | undefined;
 }
@@ -105,6 +120,16 @@ export class Subagent {
   readonly type: SubagentType;
   readonly description: string;
   invocation?: AgentInvocation | undefined;
+  readonly lineage: SubagentLineage;
+
+  /** The agent that spawned this one; undefined when the top-level session did. */
+  get ownerId(): string | undefined {
+    return this.lineage.ownerId;
+  }
+  /** 1 for the top-level session's children. */
+  get depth(): number {
+    return this.lineage.depth;
+  }
 
   // Lifecycle status and metrics — owned by a private value object; getters and
   // mutation methods below delegate to it one line.
@@ -197,6 +222,24 @@ export class Subagent {
 
   // Steer buffer — messages queued before the session is ready
   private _pendingSteers: string[] = [];
+
+  // Completed background children awaiting delivery into this agent's session.
+  private readonly childCompletions = new Map<string, Subagent>();
+  // Steers that arrive while the run waits on its children; each starts a turn.
+  private waitingSteers: string[] = [];
+  private wakeWaiter: (() => void) | undefined;
+  // Child runs whose settling already wakes the wait, so each gets one handler.
+  private readonly watchedChildRuns = new WeakSet<Promise<void>>();
+  private _waitingOn = 0;
+  private _ownerRunEnded = false;
+  /** True once the owner's run that this agent reports to has ended; cleared on resume. */
+  get ownerRunEnded(): boolean {
+    return this._ownerRunEnded;
+  }
+  /** Number of children the run is waiting for after its own turns ended; 0 when not waiting. */
+  get waitingOn(): number {
+    return this._waitingOn;
+  }
   /** Number of steer messages waiting to be delivered. */
   get pendingSteerCount(): number {
     return this._pendingSteers.length;
@@ -246,8 +289,23 @@ export class Subagent {
       this.queueSteer(message);
       return { kind: "buffered" };
     }
+    if (this._waitingOn > 0) {
+      // The session is idle between segments; a queued steer would sit until
+      // the next child completion, so the wait turns it into a new segment.
+      this.waitingSteers.push(message);
+      this.wakeWaiter?.();
+      return { kind: "delivered" };
+    }
     await this.subagentSession.steer(message);
     return { kind: "delivered" };
+  }
+
+  /** Queue a background child's completion for delivery into this agent's session. */
+  enqueueChildCompletion(child: Subagent): void {
+    // Children stopped because this run ended have no one left to report to.
+    if (!this.isRunning()) return;
+    this.childCompletions.set(child.id, child);
+    this.wakeWaiter?.();
   }
 
   /** Return the session conversation as formatted text, or undefined if no session. */
@@ -294,6 +352,7 @@ export class Subagent {
     this.type = init.type;
     this.description = init.description;
     this.invocation = init.invocation;
+    this.lineage = init.lineage ?? TOP_LEVEL_CHILD_LINEAGE;
 
     // Lifecycle status and metrics — fresh queued state unless one is supplied
     this.state = init.state ?? new SubagentState();
@@ -370,6 +429,7 @@ export class Subagent {
         model: runtime.model,
         thinkingLevel: this.execution.thinkingLevel,
         invocation: this.invocation,
+        delegationTools: runtime.delegationTools?.(this),
       });
     } catch (err) {
       // The factory disposed its own session on a post-creation failure.
@@ -397,11 +457,78 @@ export class Subagent {
         defaultMaxTurns: runConfig?.defaultMaxTurns,
         graceTurns: this.execution.graceTurns ?? runConfig?.graceTurns,
         signal: this.abortController.signal,
+        afterPrompt: (run) => this.settleChildren(run),
       });
       this.completeRun(result);
     } catch (err) {
       this.failRun(err);
     }
+  }
+
+  /**
+   * Keep the run open while children this agent spawned in the background are
+   * still active: each completion, and each steer that arrives meanwhile, is
+   * delivered as a further segment of the same run.
+   */
+  private async settleChildren(run: TurnRun): Promise<void> {
+    try {
+      await this.deliverUntilChildrenSettle(run);
+    } finally {
+      this.setWaitingOn(0);
+      this.wakeWaiter = undefined;
+    }
+  }
+
+  private async deliverUntilChildrenSettle(run: TurnRun): Promise<void> {
+    const runtime = this.admitted();
+    while (this.isRunning() && !run.exhausted) {
+      const steers = this.waitingSteers.splice(0);
+      if (steers.length) {
+        this.setWaitingOn(0);
+        await run.steer(steers.join("\n\n"));
+        continue;
+      }
+      const completions = [...this.childCompletions.values()].filter((child) => !child.consumed);
+      this.childCompletions.clear();
+      if (completions.length) {
+        this.setWaitingOn(0);
+        await run.deliver(completions.map(buildCompletionMessage));
+        continue;
+      }
+      const active = runtime.activeChildren?.(this) ?? [];
+      if (!active.length) return;
+      this.setWaitingOn(active.length);
+      const wait = () => this.untilChildEvent(active, run.signal ?? this.abortController.signal);
+      await (runtime.whileBlocked ? runtime.whileBlocked(this, wait, active) : wait());
+    }
+  }
+
+  private setWaitingOn(count: number): void {
+    if (this._waitingOn === count) return;
+    this._waitingOn = count;
+    this.runtime?.observer?.onWaitingChanged?.(this);
+  }
+
+  /** Resolve once a child settles, a completion or steer arrives, or the run is stopped. */
+  private untilChildEvent(active: readonly Subagent[], signal: AbortSignal): Promise<void> {
+    if (this.childCompletions.size || this.waitingSteers.length) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        signal.removeEventListener("abort", finish);
+        if (this.wakeWaiter === finish) this.wakeWaiter = undefined;
+        resolve();
+      };
+      this.wakeWaiter = finish;
+      signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted) finish();
+      for (const child of active) {
+        const childRun = child.promise;
+        if (!childRun || this.watchedChildRuns.has(childRun)) continue;
+        this.watchedChildRuns.add(childRun);
+        const wake = () => this.wakeWaiter?.();
+        childRun.then(wake, wake);
+      }
+    });
   }
 
   /**
@@ -561,6 +688,7 @@ export class Subagent {
         thinkingLevel: this.execution.thinkingLevel,
         invocation: this.invocation,
         resumeTranscriptPath: transcriptPath,
+        delegationTools: runtime.delegationTools?.(this),
       });
       if (!this.isRunning()) {
         await this.releaseSession();
@@ -600,6 +728,7 @@ export class Subagent {
           defaultMaxTurns: runConfig?.defaultMaxTurns,
           graceTurns: budgets?.graceTurns ?? this.execution.graceTurns ?? runConfig?.graceTurns,
           signal: combinedSignal.signal,
+          afterPrompt: (run) => this.settleChildren(run),
         }),
       );
     } catch (err) {
@@ -706,6 +835,7 @@ export class Subagent {
   abort(): boolean {
     if (!this.isRunning()) return false;
     this._pendingSteers = [];
+    this.waitingSteers = [];
     this.abortController.abort();
     this.markStopped();
     return true;
@@ -734,6 +864,15 @@ export class Subagent {
   resetForResume(startedAt: number): void {
     this.state.resetForResume(startedAt);
     this.listeners.release();
+    // Completions left from the previous run are not this run's to deliver, and
+    // the owner resuming this agent is the run it reports to now.
+    this.childCompletions.clear();
+    this._ownerRunEnded = false;
+  }
+
+  /** Stop routing this agent's completion to its owner, whose run has ended. */
+  markOwnerRunEnded(): void {
+    this._ownerRunEnded = true;
   }
 
   private workspacePrepareContext() {

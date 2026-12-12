@@ -83,14 +83,16 @@ An invalid project override still masks the global definition. Files are scanned
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `display_name` | Label shown in pickers, rows, widgets, reports, and the selected-primary footer status. | Filename |
-| `description` | Short purpose shown to the model and in the TUI. | Filename |
+| `description` | Short purpose shown to the model and in the TUI. Include which thinking levels to pick; see [Thinking levels](#thinking-levels). | Filename |
 | `mode` | `primary`, `subagent`, or `all`. | `subagent` |
 | `enabled` | Keeps a definition discoverable but unavailable when `false`. | `true` |
-| `allowed_agents` | Case-insensitive delegation allowlist used when this profile is the selected primary. `[]` denies all; omission is unrestricted. | Unrestricted |
+| `allowed_agents` | Case-insensitive delegation allowlist used whenever this profile delegates, as the selected primary or as a child. `[]` denies all; omission is unrestricted. | Unrestricted |
 | `permission` | Flat mapping from exact tool names, or `*`, to lowercase `allow` or `deny`. | All available tools allowed |
 | `context_files` | Whether child sessions discover and append the normal `AGENTS.md`/`CLAUDE.md` hierarchy. It has no effect on primary prompt assembly. | `true` |
 | `model` | Exact `provider/model` or fuzzy available-model name. | Active parent model |
 | `thinking` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. | Active parent level |
+| `allowed_thinking` | Thinking levels a caller may pick for this agent, as a list or comma-separated string; levels may be skipped. `thinking` and every stack `thinking` must be in the list. See [Thinking levels](#thinking-levels). | Unrestricted |
+| `max_depth` | Levels of agents this agent may spawn below itself, `0–16`, capped by the `maxDepth` setting. See [Nested delegation](#nested-delegation). | `0` for a child; unlimited for a primary |
 | `stacks` | Named model/thinking profiles. Stack models must use `provider/model` format. Name the go-to profile `default` to select it automatically. | None |
 | `default_stack` | Optional name of a different stack to select automatically. | `default` |
 | `max_turns` | Soft turn limit, `1–10000`; `0` also means unlimited. | Project/global setting |
@@ -107,7 +109,7 @@ The Markdown body is the profile's system instruction. There are exactly two pro
 
 #### Tool permissions
 
-`permission` is a flat mapping from exact tool names to lowercase `allow` or `deny`; `*` is the fallback. Nested mappings, arrays, `ask`, paths, command/file patterns, and globs such as `ba*` remain invalid. An omitted mapping or omitted `*` defaults to allow, and exact names override `*` regardless of YAML order. Permissions resolve against the current primary registered tools, or a child's built-ins plus child-extension tools; unknown exact names are rejected. Managed delegation tools are still stripped from children.
+`permission` is a flat mapping from exact tool names to lowercase `allow` or `deny`; `*` is the fallback. Nested mappings, arrays, `ask`, paths, command/file patterns, and globs such as `ba*` remain invalid. An omitted mapping or omitted `*` defaults to allow, and exact names override `*` regardless of YAML order. Permissions resolve against the current primary registered tools, or a child's built-ins plus child-extension tools; unknown exact names are rejected. The managed delegation tool names are always valid keys; a child receives those tools only when it may delegate (see [Nested delegation](#nested-delegation)).
 
 For child `append` prompts, built-in operational guidance is added only for enabled `read`, `edit`, `write`, `find`, and `grep` tools. `replace` omits roster-owned guidance; tool descriptions themselves are unchanged.
 
@@ -139,7 +141,7 @@ stacks:
 Split independent work, give each child a self-contained task, and synthesize the results.
 ```
 
-The three managed delegation tools are always excluded inside children as a recursion guard, even if child permissions would otherwise allow them.
+Children cannot delegate by default. A child definition opts in with `max_depth`, as described in [Nested delegation](#nested-delegation).
 
 ## Stacks, precedence, and reload
 
@@ -154,9 +156,29 @@ Stack selection precedence is:
 3. The agent's `default_stack`, when configured.
 4. The named `stacks.default` profile, or the synthetic `default` fallback when that profile is absent.
 
-When a roster primary is active, its selected stack **name** propagates to every new or resumed subagent. If the child defines a case-insensitively matching stack, the child uses that profile's model and thinking configuration. If it does not, the child falls back to the primary stack's resolved model and thinking level. Child `stack`, `model`, and `thinking` invocation arguments are rejected in this mode, so callers do not need to pass `stack` when delegating.
+When a roster primary is active, its selected stack **name** propagates to every new or resumed subagent. If the child defines a case-insensitively matching stack, the child uses that profile's model and thinking configuration. If it does not, the child falls back to the primary stack's resolved model and thinking level. Child `stack` and `model` invocation arguments are rejected in this mode, so callers do not need to pass `stack` when delegating. A `thinking` argument is still accepted; see [Thinking levels](#thinking-levels). The stack name keeps propagating to nested children, whose fallback is the model and thinking level of the agent that spawned them.
 
 When Pi's default primary is active, children continue to resolve independently: one-off `model` and `thinking` arguments win, then the child's named-stack values, then child agent fields, then the captured Pi baseline. Thinking is clamped to a level the selected model supports, preferring the nearest lower level and otherwise the model's lowest supported level. Only authenticated models in Pi's available-model registry can resolve.
+
+### Thinking levels
+
+Any delegator, including an active roster primary, may pass `thinking` on a `subagent` call or resume to pick the child's level for that task. A requested level wins over the stack's and agent's levels. Omit it to inherit the level resolved from the stack, the agent, or the delegator.
+
+Models have different effective thinking ranges, and some need at least a certain level to work well. The `subagent` guidance tells the model to follow each agent's `description` when picking a level, so say there which levels suit which tasks:
+
+```yaml
+description: Reviews diffs. Use medium for routine changes and high for concurrency or security work; below medium the model misses cross-file issues.
+```
+
+`allowed_thinking` restricts what callers may pick, for example to enforce such a floor:
+
+```yaml
+allowed_thinking: [low, high]
+```
+
+- A requested level outside the list is rejected with an error naming the allowed levels. The `subagent` tool description lists each restricted agent's levels, for example `- planner: Plans work (thinking: low, high; can delegate)`.
+- An inherited level outside the list snaps to the nearest allowed level, preferring lower; with nothing lower, it takes the lowest allowed level. An unset inherited level also takes the lowest allowed level.
+- Clamping uses only levels that are both allowed and supported by the resolved model. If none are, resolution fails with an error rather than running at an unapproved level.
 
 Useful commands:
 
@@ -204,6 +226,24 @@ The `subagent` tool runs a child as a Pi `AgentSession` in the same process.
 - **Collection** through `get_subagent_result` can poll or wait. A wait stops early, leaving the child running, as soon as you queue a message for the parent, so a long wait never holds back your input. Collecting a settled result suppresses duplicate completion nudges.
 - **Resume** re-prompts only that child's own history. A released live session is reconstructed from its persisted child transcript.
 
+### Nested delegation
+
+Children can spawn children of their own. Two limits bound the tree:
+
+- The global `maxDepth` setting (default `2`) is the deepest agent level allowed. The primary session is depth 0 and its children are depth 1, so `1` restores primary-only delegation.
+- A definition's `max_depth` is how many levels it may spawn below itself, at any depth. Children default to `0`, so a child delegates only when its definition opts in. Primaries default to unlimited within `maxDepth`; `max_depth: 0` on a primary hides the managed tools.
+
+A child spawned at depth `d` by a delegator with `r` levels left may delegate `min(r − 1, child max_depth, maxDepth − d)` further levels. It receives `subagent`, `get_subagent_result`, and `steer_subagent` only when that is at least 1 and its `permission` allows them. Its `allowed_agents` gates which agents it may spawn.
+
+- **Scope:** each child sees, collects, steers, and resumes only the agents it spawned. The top-level session may also inspect and steer any agent in the tree, without collecting a nested result on its owner's behalf. Resume stays limited to the agent that spawned the child.
+- **Waiting:** a child does not finish while its own background agents run. Their completions arrive in the child session as task notifications that start further turns, and a steer sent while it waits starts a turn too. Turn budgets count across all of these turns. Nested completions do not reach the top-level session; the child reports them in its own result.
+- **Stopping:** stopping or failing an agent stops its active descendants, and `abortAllOnInterrupt` covers every depth.
+- **Concurrency:** `maxConcurrent` is shared across depths. A background child releases its slot while it waits on its own agents (a foreground nested call, a `get_subagent_result` wait, or the end-of-run wait) and takes one back ahead of work that has not started yet, so a full queue cannot deadlock. Nested foreground calls bypass the queue, as top-level foreground calls do.
+- **Hand-off:** steering a child that is blocked on a foreground grandchild moves the grandchild to the background, as the top-level session does when you send a message.
+- **Prompting:** the `subagent` tool description marks agents with a nonzero `max_depth` as "can delegate" and suggests handing them the whole problem, when the caller's children have depth to use. A delegating child's tool descriptions tell it that background results arrive before its run ends, rather than describing a user who keeps talking to it.
+
+Nested transcripts live under the spawning child's transcript, at `<child-session>/tasks/`.
+
 A finite `max_turns` first sends a wrap-up message. `grace_turns` controls how many additional turns are allowed before a hard abort; an unlimited grace period never hard-aborts for the soft limit. Invocation values override agent values, which override project/global defaults.
 
 Background and queued children are aborted when the parent is interrupted with `Esc` by default. Foreground children hold the parent run signal and always stop with it. The policy is configurable in `/subagents:settings`.
@@ -214,11 +254,11 @@ Child sessions live beside the parent transcript under `<parent-session>/tasks/`
 
 | Tool | Purpose | Important inputs |
 | --- | --- | --- |
-| `subagent` | Spawn or resume a child. Foreground waits; background returns an ID. A roster primary propagates its stack name; a matching child stack wins, otherwise the primary resolution is used. | `task`, `subagent_type`, `description`, `stack`, `model`, `thinking`, `max_turns`, `grace_turns`, `run_in_background`, `resume`; stack/model/thinking overrides require Pi's default primary |
+| `subagent` | Spawn or resume a child. Foreground waits; background returns an ID. A roster primary propagates its stack name; a matching child stack wins, otherwise the primary resolution is used. | `task`, `subagent_type`, `description`, `stack`, `model`, `thinking`, `max_turns`, `grace_turns`, `run_in_background`, `resume`; stack/model overrides require Pi's default primary, and `thinking` must be in the agent's `allowed_thinking` |
 | `get_subagent_result` | Inspect, wait for, and collect a background result. | `agent_id`, `wait`, `verbose` |
 | `steer_subagent` | Add an explicit mid-run message to a running child. | `agent_id`, `steering` |
 
-The three managed subagent tools are visible only when at least one enabled, authorized child target exists. Tasks and steering text must be non-empty. New tasks and resume tasks must be self-contained.
+The three managed subagent tools are visible only when at least one enabled, authorized child target exists and the primary has delegation depth left. Delegating children receive their own copies, scoped to the agents they spawn. Tasks and steering text must be non-empty. New tasks and resume tasks must be self-contained.
 
 ## Extension service
 
@@ -245,9 +285,9 @@ const result = service.inspect(id);
 - `waitForAll` and `hasRunning`
 - `registerWorkspaceProvider`, returning a disposer
 
-Service spawns are background by default. `foreground: true` starts immediately but still returns an ID synchronously; callers can inspect or await through the service. `bypassQueue` is intended for integrations that must start immediately. As with tool launches, an active roster primary propagates its stack name, uses a matching child stack when present, falls back to the primary resolution otherwise, and rejects a service request's child `stack` override.
+Service spawns are background by default. `foreground: true` starts immediately but still returns an ID synchronously; callers can inspect or await through the service. `bypassQueue` is intended for integrations that must start immediately. As with tool launches, an active roster primary propagates its stack name, uses a matching child stack when present, falls back to the primary resolution otherwise, and rejects a service request's child `stack` override. `thinking` follows the same rules as the tool argument. Service spawns act for the top-level session; resuming a nested agent through the service is rejected because only the agent that spawned it may resume it.
 
-`SUBAGENT_EVENTS` exports the high-level event channel names: `subagents:created`, `started`, `completed`, `failed`, `resumed`, `compacted`, and `steered`. Ordered `subagents:child:*` session lifecycle events are also emitted for synchronous observers. `SubagentRecord` includes status, invocation, usage, context, compaction, conversation, result/error, and transcript metadata.
+`SUBAGENT_EVENTS` exports the high-level event channel names: `subagents:created`, `started`, `completed`, `failed`, `resumed`, `compacted`, and `steered`. Ordered `subagents:child:*` session lifecycle events are also emitted for synchronous observers. `SubagentRecord` includes status, invocation, usage, context, compaction, conversation, result/error, and transcript metadata, plus `depth` and, for nested agents, `parentAgentId`. Lifecycle events and persisted `subagents:record` entries carry the same lineage fields.
 
 Only one `WorkspaceProvider` can be registered. Its `prepare()` method may return a worktree, container mount, temporary directory, or remote workspace; its `dispose()` result can append provider-owned text to the child result.
 
@@ -261,6 +301,7 @@ Settings are loaded shallowly with project values winning:
 | Setting | Default | Accepted values |
 | --- | ---: | --- |
 | `maxConcurrent` | `4` | Integer `1–1024` |
+| `maxDepth` | `2` | Integer `1–16`; the deepest agent level below the primary |
 | `defaultMaxTurns` | Unlimited | Integer `1–10000`; `0` is normalized to unlimited |
 | `graceTurns` | Unlimited | Integer `0–1000` |
 | `consumedSessionRetentionMinutes` | `10` | Integer `1–20160` |
@@ -273,6 +314,7 @@ Open `/subagents:settings` to edit the merged current values into the project la
 ```json
 {
   "maxConcurrent": 3,
+  "maxDepth": 2,
   "defaultMaxTurns": 24,
   "graceTurns": 2,
   "consumedSessionRetentionMinutes": 15,
@@ -291,9 +333,9 @@ The exported `pi-agent-roster/settings` entry point also provides the generic ty
 The UI is designed to stay useful at both wide and narrow terminal widths:
 
 - Foreground children update their native tool row in place.
-- Background children appear in an above-editor tree with state, elapsed time, turns, tool uses, context fill, stack, and model, with the thinking level beside the model when the row has room. The tree is capped and summarizes hidden rows.
+- Background children appear in an above-editor tree with state, elapsed time, turns, tool uses, context fill, stack, and model, with the thinking level beside the model when the row has room. Nested agents are indented under the agent that spawned them, and an agent waiting on its own children says how many. The tree is capped and summarizes hidden rows.
 - Pi's default `Ctrl+O` binding (`app.tools.expand`) expands or collapses tool output. An expanded subagent row includes task and session IDs, timing, budgets, activity history, and current/final output, with a pointer to the full transcript viewer.
-- `/subagents:sessions` opens a searchable picker followed by a read-only overlay that uses up to 90% of the terminal width (at least 120 columns, clamped to the terminal) and 85% of its height. Live sessions stream; released sessions load their JSONL snapshot. The header shows context-window tokens against the model window, fill percentage with a bar on wide panes, free tokens, compactions, model and thinking level, stack, turns, tool uses, elapsed time, and lifetime input/output/cache-write tokens.
+- `/subagents:sessions` opens a searchable picker followed by a read-only overlay that uses up to 90% of the terminal width (at least 120 columns, clamped to the terminal) and 85% of its height. Nested entries name the agent that spawned them. Live sessions stream; released sessions load their JSONL snapshot. The border takes the child's thinking-level color, as Pi's editor does, and carries the agent's name, status, and source. Labeled header rows show the session ID and spawner; the model and stack; the thinking level on a gauge across the levels the model supports, with the model's range and the agent's `allowed_thinking`; context-window tokens against the model window with a fill bar, free tokens, and compactions; turns, tool uses, and elapsed time; and lifetime input/output/cache-write tokens. The footer keeps a live status strip (status, thinking level, context percentage, turns) beside the scroll position and keys. Narrow panes keep only the thinking, context, and run rows.
 
 Viewer controls are `↑`/`↓` or `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`, and `q`, `Esc`, or `Ctrl+C` to close. Footer hints shorten at narrow widths.
 
@@ -311,7 +353,7 @@ Isolation is explicit rather than implied:
 
 - **Conversation:** a child receives no parent messages. `inherit_context` and service equivalents are rejected. Resume sees only the child's transcript plus the new task.
 - **Prompt/resources:** children never use Pi's default prompt; prompt templates, themes, and ambient append fragments are disabled. `context_files` independently enables or disables discovered `AGENTS.md`/`CLAUDE.md` files for either child prompt mode.
-- **Tools:** flat permissions resolve against built-ins and child-extension tools. `subagent`, `get_subagent_result`, and `steer_subagent` are always excluded afterward to prevent recursive orchestration.
+- **Tools:** flat permissions resolve against built-ins and child-extension tools. `subagent`, `get_subagent_result`, and `steer_subagent` are excluded from every child that may not delegate. A delegating child receives copies supplied by the parent extension, bound to the shared manager, concurrency limit, and depth limits. The roster's own extension copy inside a child session stays inert.
 - **Sessions:** every child has its own ID, JSONL transcript, lifecycle, usage accounting, and bounded shutdown.
 - **Filesystem:** there is **no filesystem isolation by default**. Children use the parent working directory and run in the same process with the privileges of loaded extensions. Register a `WorkspaceProvider` when worktree, container, temporary-directory, or remote isolation is required.
 - **Packages:** `excludedExtensionPackages` can prevent selected package extensions from loading in children without rewriting Pi's real settings.
@@ -324,7 +366,9 @@ Do not put secrets or assumptions from the parent chat into agent definitions. P
 | --- | --- |
 | No agents or managed tools appear | The empty default is intentional. Add an enabled `mode: subagent` or `mode: all` definition, reload, and restart if the tool catalog needs rebuilding. |
 | A project agent does not fall back to the global one | Project identity wins even when invalid. Fix or remove the project file and read the `[pi-agent-roster]` diagnostic. |
-| A primary cannot delegate | Ensure its `permission` does not deny the managed tools and `allowed_agents` admits at least one enabled child profile. |
+| A primary cannot delegate | Ensure its `permission` does not deny the managed tools, `allowed_agents` admits at least one enabled child profile, and its `max_depth` is not `0`. |
+| A child cannot delegate | Give its definition `max_depth: 1` or more, raise `maxDepth` if the child is already at the deepest level, and check its `permission` and `allowed_agents`. |
+| “does not allow thinking” | The requested level is outside the agent's `allowed_thinking`. Pick a listed level or omit `thinking` to inherit one. |
 | “Model not found” or authentication error | Use `/login`, confirm the model is in Pi's available registry, and use `provider/model` for named stack entries. Failed selection preserves the current profile. |
 | A stack disappeared | Run `/stack <agent> auto` to clear the override, or choose `default` (the named go-to profile when defined, otherwise the synthetic fallback); stale overrides otherwise fall back with a warning. |
 | “Unknown child tools” | Each exact `permission` key must be built in or registered by an extension that the child actually loads. Check Pi package filters and `excludedExtensionPackages`. |

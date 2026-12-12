@@ -9,12 +9,14 @@ export interface SettingsToast {
 /** Narrow settings interface required by the subagents:settings command. */
 export interface SubagentsSettingsManager {
   readonly maxConcurrent: number;
+  readonly maxDepth: number;
   readonly defaultMaxTurns: number | undefined;
   readonly graceTurns: number | undefined;
   readonly consumedSessionRetentionMinutes: number;
   readonly unconsumedSessionRetentionMinutes: number;
   readonly abortAllOnInterrupt: boolean;
   applyMaxConcurrent(n: number): SettingsToast;
+  applyMaxDepth(n: number): SettingsToast;
   applyDefaultMaxTurns(n: number | undefined): SettingsToast;
   applyGraceTurns(n: number | undefined): SettingsToast;
   applyConsumedSessionRetentionMinutes(n: number): SettingsToast;
@@ -85,6 +87,17 @@ const SETTINGS: readonly SettingDescriptor[] = [
     maximum: 1024,
     validationMessage: "Must be an integer from 1 through 1024.",
     apply: (settings, n) => settings.applyMaxConcurrent(n),
+  },
+  {
+    kind: "numeric",
+    label: "Max subagent depth",
+    currentDisplay: (settings) => settings.maxDepth,
+    inputTitle: "Deepest subagent level below the primary (1 = only the primary delegates)",
+    inputDefault: (settings) => String(settings.maxDepth),
+    minimum: 1,
+    maximum: 16,
+    validationMessage: "Must be an integer from 1 through 16.",
+    apply: (settings, n) => settings.applyMaxDepth(n),
   },
   {
     kind: "numeric",

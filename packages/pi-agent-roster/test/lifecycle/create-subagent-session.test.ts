@@ -1,3 +1,4 @@
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createSubagentSession } from "../../src/lifecycle/create-subagent-session.ts";
 import { SubagentSession } from "../../src/lifecycle/subagent-session.ts";
@@ -420,5 +421,79 @@ describe("createSubagentSession — recursion guard", () => {
     );
 
     expect(session.setActiveToolsByName).not.toHaveBeenCalled();
+  });
+});
+
+describe("createSubagentSession — delegation tools", () => {
+  const delegationTools = ["subagent", "get_subagent_result", "steer_subagent"].map(
+    (name) => ({ name }) as unknown as ToolDefinition,
+  );
+
+  it("hands a delegating child its parent-scoped tools instead of excluding them", async () => {
+    arrangeFactory();
+    const registry = createAgentLookup({
+      permission: { "*": "deny", read: "allow", subagent: "allow", get_subagent_result: "allow" },
+    });
+
+    await createSubagentSession(
+      {
+        baseline: STUB_SNAPSHOT,
+        modelRegistry: MODEL_REGISTRY,
+        type: "Explore",
+        delegationTools: delegationTools.slice(0, 2),
+      },
+      createSubagentSessionDeps({ io, exec, registry }),
+    );
+
+    expect(io.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tools: ["read", "subagent", "get_subagent_result"],
+        customTools: delegationTools.slice(0, 2),
+        excludeTools: ["steer_subagent"],
+      }),
+    );
+    expect(io.assemblerIO.buildAgentPrompt).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.any(String),
+      expect.anything(),
+      ["read", "subagent", "get_subagent_result"],
+    );
+  });
+
+  it("accepts delegation tools in permission even when no child extension registers them", async () => {
+    arrangeFactory();
+    const registry = createAgentLookup({
+      name: "Custom",
+      source: "project",
+      permission: { "*": "deny", read: "allow", subagent: "deny", steer_subagent: "deny" },
+    });
+
+    await createSubagentSession(
+      { baseline: STUB_SNAPSHOT, modelRegistry: MODEL_REGISTRY, type: "Custom" },
+      createSubagentSessionDeps({ io, exec, registry }),
+    );
+
+    expect(io.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tools: ["read"],
+        excludeTools: ["subagent", "get_subagent_result", "steer_subagent"],
+      }),
+    );
+    expect(io.createSession.mock.calls[0]?.[0]).not.toHaveProperty("customTools");
+  });
+
+  it("does not advertise delegation to a child that was given no delegation tools", async () => {
+    arrangeFactory();
+    const registry = createAgentLookup({ permission: undefined });
+
+    await createSubagentSession(
+      { baseline: STUB_SNAPSHOT, modelRegistry: MODEL_REGISTRY, type: "Explore" },
+      createSubagentSessionDeps({ io, exec, registry }),
+    );
+
+    const enabled = io.assemblerIO.buildAgentPrompt.mock.lastCall?.[3] as string[];
+    expect(enabled).toContain("read");
+    expect(enabled).not.toContain("subagent");
+    expect(io.createSession.mock.calls[0]?.[0].tools).not.toContain("subagent");
   });
 });

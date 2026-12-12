@@ -13,6 +13,12 @@ import {
   resolvePermittedToolNames,
   unknownPermissionToolNames,
 } from "../config/tool-permissions.ts";
+import {
+  allowsTarget,
+  childLineage,
+  primaryRemainingDepth,
+  type SubagentLineage,
+} from "../delegation/scope.ts";
 import type { AgentStackOverrides } from "../stacks/stack-resolver.ts";
 import { resolveAgentStack } from "../stacks/stack-resolver.ts";
 import type { AgentConfig } from "../types.ts";
@@ -50,6 +56,8 @@ export interface PrimaryControllerOptions {
   registry: AgentTypeRegistry;
   stackOverrides: AgentStackOverrides;
   footerStatus: FooterStatus;
+  /** Live global `maxDepth` setting; defaults to 2. */
+  getMaxDepth?: (() => number) | undefined;
 }
 
 export class PrimaryController {
@@ -451,14 +459,29 @@ export class PrimaryController {
     if (target.enabled === false || (mode !== "subagent" && mode !== "all")) {
       return `Agent type ${JSON.stringify(canonical)} is not available as a subagent`;
     }
-    if (!this.selected?.agent.allowedAgents) return;
-    const allowed = new Set(this.selected.agent.allowedAgents.map(normalizeAgentId));
-    if (
-      allowed.has(normalizeAgentId(canonical)) ||
-      allowed.has(normalizeAgentId(target.id ?? target.name))
-    )
-      return;
+    if (!this.selected || allowsTarget(this.selected.agent, target)) return;
     return `Primary agent ${JSON.stringify(this.selected.name)} is not authorized to delegate to ${JSON.stringify(canonical)}.`;
+  }
+
+  /** Lineage for a child the top-level session spawns, within the primary's `max_depth`. */
+  lineageFor(target: AgentConfig): SubagentLineage | string {
+    const maxDepth = this.maxDepth();
+    return childLineage(
+      {
+        depth: 0,
+        remainingDepth: primaryRemainingDepth(this.selected?.agent, maxDepth),
+        maxDepth,
+        ...(this.selected ? { propagatedStack: this.selected.stack } : {}),
+      },
+      target,
+      this.selected
+        ? `Primary agent ${JSON.stringify(this.selected.name)}`
+        : "Pi's default primary",
+    );
+  }
+
+  private maxDepth(): number {
+    return this.options.getMaxDepth?.() ?? 2;
   }
 
   private resolveSelection(name: string): Selection | undefined | string {
@@ -601,15 +624,12 @@ export class PrimaryController {
   private visibleTools(tools: string[], selection = this.selected, desired = tools): string[] {
     const hasTarget =
       !this.delegationDenied &&
-      this.options.registry.getSubagentTypes().some((type) => {
-        if (!selection?.agent.allowedAgents) return true;
-        const config = this.options.registry.resolveAgentConfig(type);
-        const allowed = new Set(selection.agent.allowedAgents.map(normalizeAgentId));
-        return (
-          allowed.has(normalizeAgentId(type)) ||
-          allowed.has(normalizeAgentId(config.id ?? config.name))
+      primaryRemainingDepth(selection?.agent, this.maxDepth()) >= 1 &&
+      this.options.registry
+        .getSubagentTypes()
+        .some((type) =>
+          allowsTarget(selection?.agent, this.options.registry.resolveAgentConfig(type)),
         );
-      });
     const managed = new Set<string>(MANAGED_SUBAGENT_TOOLS);
     const unrelated = tools.filter((name) => !managed.has(name));
     if (!hasTarget) return unrelated;

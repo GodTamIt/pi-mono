@@ -149,6 +149,23 @@ describe("settings persistence", () => {
       expect(loadSettings(globalDir, projectDir).maxConcurrent).toBeUndefined();
     });
 
+    it("accepts maxDepth within 1..16", () => {
+      writeProject({ maxDepth: 3 });
+      expect(loadSettings(globalDir, projectDir)).toEqual({ maxDepth: 3 });
+    });
+
+    it.each([0, 17, 1.5])(
+      "drops out-of-range or non-integer maxDepth %j with a diagnostic",
+      (v) => {
+        writeProject({ maxDepth: v, graceTurns: 5 });
+        const warnings = captureWarn(() => {
+          expect(loadSettings(globalDir, projectDir)).toEqual({ graceTurns: 5 });
+        });
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain("maxDepth");
+      },
+    );
+
     it("accepts defaultMaxTurns: 0 (explicit unlimited)", () => {
       writeProject({ defaultMaxTurns: 0 });
       expect(loadSettings(globalDir, projectDir)).toEqual({ defaultMaxTurns: 0 });
@@ -590,6 +607,7 @@ describe("SettingsManager", () => {
       const sm = new SettingsManager({ emit: vi.fn(), cwd: "/tmp", agentDir: "/nonexistent" });
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
         abortAllOnInterrupt: true,
@@ -603,6 +621,7 @@ describe("SettingsManager", () => {
       sm.maxConcurrent = 8;
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 8,
+        maxDepth: 2,
         graceTurns: 3,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
@@ -615,6 +634,7 @@ describe("SettingsManager", () => {
       sm.defaultMaxTurns = 20;
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         defaultMaxTurns: 20,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
@@ -628,6 +648,7 @@ describe("SettingsManager", () => {
       sm.unconsumedSessionRetentionMinutes = 1440;
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         consumedSessionRetentionMinutes: 30,
         unconsumedSessionRetentionMinutes: 1440,
         abortAllOnInterrupt: true,
@@ -639,6 +660,7 @@ describe("SettingsManager", () => {
       sm.toggleAbortAllOnInterrupt();
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
         abortAllOnInterrupt: false,
@@ -649,6 +671,7 @@ describe("SettingsManager", () => {
       const sm = new SettingsManager({ emit: vi.fn(), cwd: "/tmp", agentDir: "/nonexistent" });
       expect(sm.snapshot()).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
         abortAllOnInterrupt: true,
@@ -684,6 +707,7 @@ describe("SettingsManager", () => {
       const written = JSON.parse(readFileSync(settingsPath, "utf-8"));
       expect(written).toEqual({
         maxConcurrent: 4,
+        maxDepth: 2,
         graceTurns: 7,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
@@ -703,6 +727,7 @@ describe("SettingsManager", () => {
       );
       expect(written).toEqual({
         maxConcurrent: 5,
+        maxDepth: 2,
         consumedSessionRetentionMinutes: 10,
         unconsumedSessionRetentionMinutes: 720,
         abortAllOnInterrupt: true,
@@ -717,6 +742,7 @@ describe("SettingsManager", () => {
       expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
         settings: {
           maxConcurrent: 4,
+          maxDepth: 2,
           graceTurns: 3,
           consumedSessionRetentionMinutes: 10,
           unconsumedSessionRetentionMinutes: 720,
@@ -755,6 +781,7 @@ describe("SettingsManager", () => {
         expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
           settings: {
             maxConcurrent: 4,
+            maxDepth: 2,
             consumedSessionRetentionMinutes: 10,
             unconsumedSessionRetentionMinutes: 720,
             abortAllOnInterrupt: true,
@@ -807,6 +834,42 @@ describe("SettingsManager", () => {
       const sm = new SettingsManager({ emit: vi.fn(), cwd: projectDir, agentDir: "/nonexistent" });
       expect(() => sm.applyMaxConcurrent(6)).not.toThrow();
       expect(sm.maxConcurrent).toBe(6);
+    });
+  });
+
+  describe("maxDepth", () => {
+    let projectDir: string;
+
+    beforeEach(() => {
+      projectDir = mkdtempSync(join(tmpdir(), "pi-sm-depth-"));
+    });
+
+    afterEach(() => {
+      rmSync(projectDir, { recursive: true, force: true });
+    });
+
+    it("defaults to 2", () => {
+      const sm = new SettingsManager({ emit: vi.fn(), cwd: projectDir, agentDir: "/nonexistent" });
+      expect(sm.maxDepth).toBe(2);
+    });
+
+    it("applies maxDepth from the project file on load", () => {
+      mkdirSync(join(projectDir, ".pi"), { recursive: true });
+      writeFileSync(join(projectDir, ".pi", "agent-roster.json"), JSON.stringify({ maxDepth: 3 }));
+      const sm = new SettingsManager({ emit: vi.fn(), cwd: projectDir, agentDir: "/nonexistent" });
+      sm.load();
+      expect(sm.maxDepth).toBe(3);
+    });
+
+    it("applyMaxDepth sets, persists, and returns the info toast", () => {
+      const sm = new SettingsManager({ emit: vi.fn(), cwd: projectDir, agentDir: "/nonexistent" });
+      const toast = sm.applyMaxDepth(4);
+      expect(sm.maxDepth).toBe(4);
+      expect(toast).toEqual({ message: "Max subagent depth set to 4", level: "info" });
+      const written = JSON.parse(
+        readFileSync(join(projectDir, ".pi", "agent-roster.json"), "utf-8"),
+      );
+      expect(written.maxDepth).toBe(4);
     });
   });
 
@@ -980,6 +1043,7 @@ describe("SettingsManager", () => {
       expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
         settings: {
           maxConcurrent: 4,
+          maxDepth: 2,
           consumedSessionRetentionMinutes: 10,
           unconsumedSessionRetentionMinutes: 720,
           abortAllOnInterrupt: false,

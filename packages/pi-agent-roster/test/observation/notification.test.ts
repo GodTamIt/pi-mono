@@ -197,6 +197,8 @@ describe("buildEventData", () => {
       id: "agent-1",
       type: "Explore",
       description: "Search files",
+      parentAgentId: undefined,
+      depth: 1,
       result: "Found 3 files",
       error: undefined,
       status: "completed",
@@ -292,6 +294,20 @@ describe("NotificationManager", () => {
     const system = makeManager(args);
     const consumedRecord = createTestSubagent({ id: "consumed-1", consumedAt: 5000 });
     system.sendCompletion(consumedRecord);
+    expect(args.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("sendCompletion leaves a nested agent's completion to the agent that spawned it", () => {
+    const args = makeArgs();
+    const system = makeManager(args);
+    const nested = createTestSubagent({
+      id: "nested-1",
+      lineage: { ownerId: "owner-1", depth: 2, remainingDepth: 0 },
+    });
+    system.sendCompletion(nested);
+    system.onParentAgentStart();
+    system.sendCompletion(nested);
+    system.onParentAgentSettled();
     expect(args.sendMessage).not.toHaveBeenCalled();
   });
 

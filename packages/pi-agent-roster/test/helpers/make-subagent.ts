@@ -1,3 +1,4 @@
+import type { SubagentLineage } from "../../src/delegation/scope.ts";
 import type { CreateSubagentSessionParams } from "../../src/lifecycle/create-subagent-session.ts";
 import {
   type AdmittedSubagentRuntime,
@@ -36,6 +37,7 @@ export interface TestSubagentOptions {
   type?: SubagentType;
   description?: string;
   invocation?: AgentInvocation;
+  lineage?: SubagentLineage;
   execution?: SubagentExecution;
   runtime?: AdmittedSubagentRuntime;
   toolCallId?: string;
@@ -62,6 +64,7 @@ export function createTestSubagent(overrides: TestSubagentOptions = {}): Subagen
     type,
     description,
     invocation,
+    lineage,
     execution,
     runtime,
     toolCallId,
@@ -93,6 +96,7 @@ export function createTestSubagent(overrides: TestSubagentOptions = {}): Subagen
     type: type ?? "general-purpose",
     description: description ?? "Test task",
     invocation,
+    lineage,
     execution:
       execution ??
       makeStubExecution({

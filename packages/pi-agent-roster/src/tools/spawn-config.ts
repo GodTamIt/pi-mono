@@ -2,7 +2,11 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentTypeRegistry } from "../config/agent-types.ts";
 import { resolveAgentInvocationConfig } from "../config/invocation-config.ts";
 import type { ModelRegistry } from "../session/model-resolver.ts";
-import { type AgentStackOverrides, resolveAgentStack } from "../stacks/stack-resolver.ts";
+import {
+  type AgentStackOverrides,
+  resolveAgentStack,
+  resolveThinking,
+} from "../stacks/stack-resolver.ts";
 import type { AgentConfig, AgentInvocation, SubagentType, ThinkingLevel } from "../types.ts";
 import {
   type AgentDetails,
@@ -13,6 +17,8 @@ import {
 
 export interface ModelInfo {
   parentModel: Model<Api> | undefined;
+  /** The delegator's own thinking level, inherited when nothing else sets one. */
+  parentThinking?: ThinkingLevel | undefined;
   modelRegistry: ModelRegistry | undefined;
 }
 
@@ -24,7 +30,7 @@ export interface PropagatedStackSelection {
 
 export interface SpawnResolutionOptions {
   stackOverrides?: AgentStackOverrides | undefined;
-  /** Active primary stack name and fallback values. Child invocation overrides are disabled. */
+  /** Active primary stack name and fallback values. Stack and model overrides are disabled. */
   propagatedStack?: PropagatedStackSelection | undefined;
 }
 
@@ -159,14 +165,15 @@ export function resolveInvocationForAgent(
   }
   if (!modelInfo.modelRegistry) return { error: "No model registry available." };
 
-  if (
-    options.propagatedStack &&
-    (params.stack !== undefined || params.model !== undefined || params.thinking !== undefined)
-  ) {
+  if (options.propagatedStack && (params.stack !== undefined || params.model !== undefined)) {
     return {
-      error:
-        "stack, model, and thinking cannot override the active primary agent's propagated stack.",
+      error: "stack and model cannot override the active primary agent's propagated stack.",
     };
+  }
+
+  const thinking = parseThinking(params.thinking);
+  if (params.thinking !== undefined && !thinking) {
+    return { error: "thinking must be one of minimal, low, medium, high, xhigh, or max" };
   }
 
   if (options.propagatedStack) {
@@ -175,13 +182,20 @@ export function resolveInvocationForAgent(
       (name) => normalizeStackName(name) === normalizeStackName(stack),
     );
     if (!childStack) {
+      const resolvedThinking = resolveThinking({
+        agent,
+        model: fallbackModel,
+        requested: thinking,
+        inherited: fallbackThinking,
+      });
+      if (!resolvedThinking.ok) return { error: resolvedThinking.error };
       return {
         agent,
         model: fallbackModel,
         invocation: {
           stack,
           modelName: `${fallbackModel.provider}/${fallbackModel.id}`,
-          thinking: fallbackThinking,
+          thinking: resolvedThinking.thinking,
         },
       };
     }
@@ -192,6 +206,7 @@ export function resolveInvocationForAgent(
       runtimeModel: fallbackModel,
       runtimeThinking: fallbackThinking,
       explicitStack: childStack,
+      thinking,
     });
     if (!resolved.ok) return { error: resolved.error };
     if (!resolved.value.model || !resolved.value.modelName) {
@@ -208,10 +223,6 @@ export function resolveInvocationForAgent(
     };
   }
 
-  const thinking = parseThinking(params.thinking);
-  if (params.thinking !== undefined && !thinking) {
-    return { error: "thinking must be one of minimal, low, medium, high, xhigh, or max" };
-  }
   const explicitStack = params.stack === undefined ? undefined : trimmedString(params.stack);
   if (params.stack !== undefined && !explicitStack)
     return { error: "stack must be a non-empty string" };
@@ -222,6 +233,7 @@ export function resolveInvocationForAgent(
     agent,
     registry: modelInfo.modelRegistry,
     runtimeModel: modelInfo.parentModel,
+    runtimeThinking: modelInfo.parentThinking,
     explicitStack,
     sessionOverride: options.stackOverrides?.get(agent),
     model,

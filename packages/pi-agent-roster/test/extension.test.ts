@@ -1,15 +1,22 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
+import {
+  createEventBus,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
+import { markChildEventBus } from "../src/delegation/child-marker.ts";
 import extension from "../src/index.ts";
 import { PRIMARY_AGENT_FLAG, PRIMARY_STACK_FLAG } from "../src/public.ts";
+import {
+  getSubagentsService,
+  publishSubagentsService,
+  type SubagentsService,
+} from "../src/service/service.ts";
 
 function loadExtension() {
   const pi = {
@@ -20,7 +27,7 @@ function loadExtension() {
   return pi;
 }
 
-function loadInteractiveExtension() {
+function loadInteractiveExtension(events: unknown = { emit: vi.fn(), on: vi.fn(() => vi.fn()) }) {
   const pi = {
     registerFlag: vi.fn(),
     registerMessageRenderer: vi.fn(),
@@ -35,7 +42,7 @@ function loadInteractiveExtension() {
     setActiveTools: vi.fn(),
     setModel: vi.fn(async () => true),
     on: vi.fn(),
-    events: { emit: vi.fn(), on: vi.fn(() => vi.fn()) },
+    events,
     appendEntry: vi.fn(),
     sendMessage: vi.fn(),
     sendUserMessage: vi.fn(),
@@ -143,5 +150,31 @@ describe("pi-agent-roster extension", () => {
 
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
     expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("stays inert when loaded into a child session the roster created", () => {
+    const parentService = { marker: "parent" } as unknown as SubagentsService;
+    const unpublish = publishSubagentsService(parentService);
+    try {
+      const pi = loadInteractiveExtension(markChildEventBus(createEventBus()));
+
+      expect(pi.registerFlag).not.toHaveBeenCalled();
+      expect(pi.registerTool).not.toHaveBeenCalled();
+      expect(pi.registerCommand).not.toHaveBeenCalled();
+      expect(pi.registerShortcut).not.toHaveBeenCalled();
+      expect(pi.on).not.toHaveBeenCalled();
+      expect(getSubagentsService()).toBe(parentService);
+    } finally {
+      unpublish();
+    }
+  });
+
+  it("registers its tools on an unmarked event bus", () => {
+    const pi = loadInteractiveExtension(createEventBus());
+
+    expect(vi.mocked(pi.registerTool).mock.calls.map(([tool]) => tool.name)).toEqual(
+      expect.arrayContaining(["subagent", "get_subagent_result", "steer_subagent"]),
+    );
+    expect(pi.registerFlag).toHaveBeenCalledTimes(2);
   });
 });

@@ -18,8 +18,11 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { AgentConfigLookup } from "../config/agent-types.ts";
+import type { SubagentStatus } from "../lifecycle/subagent-state.ts";
 import type { ContextUsageSnapshot } from "../lifecycle/usage.ts";
+import type { ThinkingLevel } from "../types.ts";
 import { formatContextPercent, sanitizeTerminalText } from "./display.ts";
+import { GLYPHS } from "./glyphs.ts";
 import { type RosterPickerItem, showRosterPicker } from "./roster-picker.ts";
 import {
   fileSnapshotSource,
@@ -32,6 +35,7 @@ import {
   type TranscriptStats,
 } from "./session-navigation.ts";
 import { TranscriptContent } from "./transcript-content.ts";
+import { statusPresentation } from "./widget-renderer.ts";
 
 const MIN_VIEWPORT = 3;
 const VIEWPORT_HEIGHT_PCT = 85;
@@ -40,8 +44,21 @@ const OVERLAY_WIDTH_PCT = 90;
 const MIN_OVERLAY_WIDTH = 120;
 const CONTEXT_BAR_WIDTH = 20;
 const MIN_CONTEXT_BAR_WIDTH = 70;
+/** Header label column: the longest label, "Thinking", plus two spaces. */
+const LABEL_WIDTH = 10;
+/** Below this inner width the header drops labels and its least useful rows. */
+const NARROW_WIDTH = 60;
+const THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 
-type OverlayTheme = Pick<Theme, "bold" | "fg">;
+/** Pi's themes color each thinking level; the overlay borrows them, as Pi's editor does. */
+type OverlayTheme = Pick<Theme, "bold" | "fg"> & Partial<Pick<Theme, "getThinkingBorderColor">>;
 
 export type OverlayComponentFactory<R> = (
   tui: TUI,
@@ -63,6 +80,8 @@ export interface SessionNavigatorParams {
   registry: AgentConfigLookup;
   cwd: string;
   readFile: (path: string) => string;
+  /** Thinking levels a `provider/model` name supports, when the model is known. */
+  thinkingLevels?: ((modelName: string) => readonly ThinkingLevel[] | undefined) | undefined;
 }
 
 export interface TranscriptOverlayOptions {
@@ -77,6 +96,10 @@ export interface TranscriptOverlayOptions {
   stats?: (() => TranscriptStats) | undefined;
 }
 
+function spawnedBy(entry: NavigationIdentity): string {
+  return entry.parentId ? ` · spawned by ${sanitizeTerminalText(entry.parentId)}` : "";
+}
+
 export class SessionNavigatorHandler {
   async handle({
     ui,
@@ -86,6 +109,7 @@ export class SessionNavigatorHandler {
     registry,
     cwd,
     readFile,
+    thinkingLevels,
   }: SessionNavigatorParams): Promise<void> {
     const entries = listNavigableAgents(agents, registry);
     if (entries.length === 0) {
@@ -97,7 +121,7 @@ export class SessionNavigatorHandler {
       value: entry.key,
       label: `${entry.name} · ${entry.status}`,
       description: entry.description,
-      secondary: `ID ${entry.id} · ${entry.duration} · ${entry.toolUses} tool uses · ${entry.sourceLabel}`,
+      secondary: `ID ${entry.id}${spawnedBy(entry)} · ${entry.duration} · ${entry.toolUses} tool uses · ${entry.sourceLabel}`,
     }));
     const selectedKey = await showRosterPicker({ ui, mode, hasUI }, "Subagent sessions", items);
     const entry = entries.find((candidate) => candidate.key === selectedKey);
@@ -106,7 +130,7 @@ export class SessionNavigatorHandler {
     if (mode !== "tui") {
       const output = entry.outputFile ? ` · output ${sanitizeTerminalText(entry.outputFile)}` : "";
       ui.notify(
-        `${sanitizeTerminalText(entry.name)} · ${entry.status} · ${entry.duration} · ${entry.toolUses} tool uses · ${entry.sourceLabel} · ID ${sanitizeTerminalText(entry.id)}${output}`,
+        `${sanitizeTerminalText(entry.name)} · ${entry.status} · ${entry.duration} · ${entry.toolUses} tool uses · ${entry.sourceLabel} · ID ${sanitizeTerminalText(entry.id)}${spawnedBy(entry)}${output}`,
         "info",
       );
       return;
@@ -123,6 +147,12 @@ export class SessionNavigatorHandler {
       return;
     }
 
+    // Neither fact changes during a run, so read them once rather than per frame.
+    const modelName = entry.record.invocation?.modelName;
+    const thinkingFacts = {
+      thinkingLevels: modelName ? safely(() => thinkingLevels?.(modelName)) : undefined,
+      allowedThinking: allowedThinkingOf(registry, entry.record.type),
+    };
     await ui.custom<undefined>(
       (tui, theme, _keybindings, done) =>
         new TranscriptOverlay({
@@ -133,7 +163,7 @@ export class SessionNavigatorHandler {
           done,
           cwd,
           markdownTheme: getMarkdownTheme(),
-          stats: () => readTranscriptStats(entry.record),
+          stats: () => ({ ...readTranscriptStats(entry.record), ...thinkingFacts }),
         }),
       {
         overlay: true,
@@ -145,6 +175,22 @@ export class SessionNavigatorHandler {
         },
       },
     );
+  }
+}
+
+function allowedThinkingOf(
+  registry: AgentConfigLookup,
+  type: string,
+): readonly ThinkingLevel[] | undefined {
+  return safely(() => registry.resolveAgentConfig(type).allowedThinking);
+}
+
+/** Header extras are optional: a lookup that fails leaves the field out. */
+function safely<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
   }
 }
 
@@ -226,28 +272,30 @@ export class TranscriptOverlay implements Component {
     if (width < 6) return [];
     const innerWidth = width - 4;
     this.renderedInnerWidth = innerWidth;
-    const header = this.header(innerWidth);
+    const stats = this.readStats();
+    const header = this.header(innerWidth, stats);
     const totalLines = this.content.lineCount(innerWidth);
-    const footer = this.footer(innerWidth, totalLines, this.scrollOffset);
+    const footer = this.footer(innerWidth, stats, totalLines, this.scrollOffset);
     const viewportHeight = this.viewportHeight(header.length, footer.length);
     this.renderedViewportHeight = viewportHeight;
     const maxScroll = Math.max(0, totalLines - viewportHeight);
     if (this.autoScroll) this.scrollOffset = maxScroll;
     const visibleStart = Math.min(this.scrollOffset, maxScroll);
     const visible = this.content.slice(innerWidth, visibleStart, viewportHeight);
-    const finalFooter = this.footer(innerWidth, totalLines, visibleStart);
+    const finalFooter = this.footer(innerWidth, stats, totalLines, visibleStart);
 
+    const border = this.borderPaint(stats);
     const row = (content: string): string => {
       const clipped = clipToWidth(content, innerWidth);
       const padding = " ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)));
-      return `${this.theme.fg("border", "│")} ${clipped}${padding} ${this.theme.fg("border", "│")}`;
+      return `${border("│")} ${clipped}${padding} ${border("│")}`;
     };
-    const horizontal = row(this.theme.fg("dim", "─".repeat(innerWidth)));
-    const lines = [this.theme.fg("border", `╭${"─".repeat(width - 2)}╮`)];
-    lines.push(...header.map(row), horizontal);
+    const divider = border(`├${"─".repeat(width - 2)}┤`);
+    const lines = [this.topBorder(width, stats, border)];
+    lines.push(...header.map(row), divider);
     for (let index = 0; index < viewportHeight; index++) lines.push(row(visible[index] ?? ""));
-    lines.push(horizontal, ...finalFooter.map(row));
-    lines.push(this.theme.fg("border", `╰${"─".repeat(width - 2)}╯`));
+    lines.push(divider, ...finalFooter.map(row));
+    lines.push(border(`╰${"─".repeat(width - 2)}╯`));
     return lines;
   }
 
@@ -272,32 +320,83 @@ export class TranscriptOverlay implements Component {
     this.unsubscribe = undefined;
   }
 
-  private header(width: number): string[] {
-    const available = Math.max(1, width);
-    const stats = this.readStats();
+  /** The border takes the child's thinking color, like Pi's editor border. */
+  private borderPaint(stats: TranscriptStats | undefined): (text: string) => string {
+    const level = thinkingLevelOf(stats?.thinking);
+    if (level && this.theme.getThinkingBorderColor) return this.theme.getThinkingBorderColor(level);
+    return (text) => this.theme.fg("border", text);
+  }
+
+  /** `╭─ ● name running ──── live session ─╮`, dropping the right label before the title. */
+  private topBorder(
+    width: number,
+    stats: TranscriptStats | undefined,
+    border: (text: string) => string,
+  ): string {
     const status = stats?.status ?? this.session.status;
-    const identity = `${sanitizeTerminalText(this.session.name)} · ${status}`;
-    const metadata = `ID ${sanitizeTerminalText(this.session.id)} · ${sanitizeTerminalText(this.session.sourceLabel)}`;
-    const lines =
-      available >= 20 && available < 60
-        ? [
-            ...boundedWrap(this.theme.bold(identity), available, 1),
-            ...boundedWrap(this.theme.fg("dim", metadata), available, 1),
-          ]
-        : boundedWrap(this.theme.bold(`${identity} · ${metadata}`), available, 2);
+    const presentation = statusPresentation(status);
+    const icon = this.theme.fg(presentation.color, statusIcon(status));
+    const name = this.theme.bold(sanitizeTerminalText(this.session.name));
+    const state = this.theme.fg(presentation.color, presentation.text);
+    const title = ` ${icon} ${name} ${state} `;
+    const label = ` ${this.theme.fg("dim", sanitizeTerminalText(this.session.sourceLabel))} `;
+    const available = width - 4;
+    const fitted = visibleWidth(title) <= available ? title : clipToWidth(title, available, "");
+    const right = visibleWidth(fitted) + visibleWidth(label) <= available ? label : "";
+    const fill = "─".repeat(Math.max(0, available - visibleWidth(fitted) - visibleWidth(right)));
+    return `${border("╭─")}${fitted}${border(fill)}${right}${border("─╮")}`;
+  }
+
+  private header(width: number, stats: TranscriptStats | undefined): string[] {
+    const available = Math.max(1, width);
+    const narrow = available < NARROW_WIDTH;
+    const dim = (text: string) => this.theme.fg("dim", text);
+    const lines: string[] = [];
     if (this.session.description && available >= 20) {
-      lines.push(
-        ...boundedWrap(
-          this.theme.fg("dim", sanitizeTerminalText(this.session.description)),
-          available,
-          2,
-        ),
-      );
+      const description = sanitizeTerminalText(this.session.description);
+      lines.push(...boundedWrap(description, available, narrow ? 1 : 2));
     }
-    if (stats && available >= 20) {
-      lines.push(...this.statsLines(stats, available));
+    const session = [
+      `ID ${sanitizeTerminalText(this.session.id)}`,
+      this.session.parentId ? `spawned by ${sanitizeTerminalText(this.session.parentId)}` : "",
+      narrow ? sanitizeTerminalText(this.session.sourceLabel) : "",
+    ]
+      .filter(Boolean)
+      .map(dim);
+    if (!stats || available < 20) {
+      lines.push(...packParts(session, dim(" · "), available).slice(0, 2));
+      return lines;
     }
+    const rows: Array<[string, string[]]> = [
+      ["Session", session],
+      ["Model", this.modelParts(stats)],
+      ["Thinking", this.thinkingParts(stats, available)],
+      ["Context", this.contextParts(stats, available)],
+      ["Run", this.runParts(stats)],
+      ["Tokens", this.tokenParts(stats)],
+    ];
+    if (lines.length > 0 && !narrow) lines.push("");
+    // Narrow panes keep the rows that change during a run, so the viewport survives.
+    const kept = narrow
+      ? rows.filter(([label]) => ["Thinking", "Context", "Run"].includes(label))
+      : rows;
+    for (const [label, parts] of kept) lines.push(...this.labeledRow(label, parts, available));
     return lines;
+  }
+
+  /** A dim label column, then the parts packed into the rest of the row. */
+  private labeledRow(label: string, parts: readonly string[], width: number): string[] {
+    if (parts.length === 0) return [];
+    const separator = this.theme.fg("dim", " · ");
+    if (width < NARROW_WIDTH) {
+      const tag = this.theme.fg("dim", `${label.toLowerCase()} `);
+      return packParts([`${tag}${parts[0]}`, ...parts.slice(1)], separator, width).slice(0, 1);
+    }
+    const valueWidth = width - LABEL_WIDTH;
+    return packParts(parts, separator, valueWidth).map(
+      (line, index) =>
+        `${index === 0 ? this.theme.fg("dim", label.padEnd(LABEL_WIDTH)) : " ".repeat(LABEL_WIDTH)}${line}`,
+    );
   }
 
   private readStats(): TranscriptStats | undefined {
@@ -308,61 +407,100 @@ export class TranscriptOverlay implements Component {
     }
   }
 
-  /** Context occupancy, run facts, and lifetime usage, packed at semantic boundaries. */
-  private statsLines(stats: TranscriptStats, width: number): string[] {
+  private modelParts(stats: TranscriptStats): string[] {
     const dim = (text: string) => this.theme.fg("dim", text);
-    const separator = dim(" · ");
-
-    const contextParts = [this.contextSummary(stats.context)];
-    const percent = stats.context?.percent ?? null;
-    if (percent !== null) {
-      contextParts.push(this.theme.fg(contextColor(percent), formatContextPercent(percent)));
-      if (width >= MIN_CONTEXT_BAR_WIDTH) contextParts.push(this.contextBar(percent));
-    }
-    const free = freeTokens(stats.context);
-    if (free !== undefined) contextParts.push(dim(`free: ${compactCount(free)}`));
-    contextParts.push(dim(`compactions: ${stats.compactionCount}`));
-
-    const model = stats.model ? sanitizeTerminalText(stats.model) : undefined;
-    const thinking = stats.thinking ? sanitizeTerminalText(stats.thinking) : undefined;
-    const runParts = [
-      model ? `model: ${model}${thinking ? ` (${thinking})` : ""}` : undefined,
-      !model && thinking ? `thinking: ${thinking}` : undefined,
-      stats.stack ? `stack: ${sanitizeTerminalText(stats.stack)}` : undefined,
-      stats.turnCount !== undefined
-        ? `turns: ${stats.turnCount}/${stats.maxTurns ?? "∞"}`
-        : undefined,
-      `tools: ${stats.toolUses}`,
-      `elapsed: ${stats.duration}`,
-    ]
-      .filter((part): part is string => part !== undefined)
-      .map(dim);
-
-    const usage = stats.lifetimeUsage;
-    const usageParts = usage
-      ? [
-          `tokens: ${compactCount(usage.input)} in`,
-          `${compactCount(usage.output)} out`,
-          `${compactCount(usage.cacheWrite)} cache write`,
-          `${compactCount(usage.input + usage.output + usage.cacheWrite)} total`,
-        ].map(dim)
-      : [];
-
-    const rows = [
-      ...packParts(contextParts, separator, width),
-      ...packParts(runParts, separator, width),
-      ...packParts(usageParts, separator, width),
+    return [
+      stats.model ? sanitizeTerminalText(stats.model) : dim("default"),
+      ...(stats.stack ? [`${dim("stack ")}${sanitizeTerminalText(stats.stack)}`] : []),
     ];
-    // Narrow panes keep a bounded header so the transcript viewport survives.
-    return width < 60 ? rows.slice(0, 3) : rows;
   }
 
-  private contextSummary(context: ContextUsageSnapshot | null): string {
+  /**
+   * The level, a gauge over the levels the model supports (each cell in its
+   * level's color), and the range the agent allows. Thinking levels mean
+   * different things on different models, so the range is the useful context.
+   */
+  private thinkingParts(stats: TranscriptStats, width: number): string[] {
     const dim = (text: string) => this.theme.fg("dim", text);
-    if (!context) return dim("context: unavailable");
-    const used = context.tokens === null ? "?" : compactCount(context.tokens);
-    const window = context.contextWindow ? ` / ${compactCount(context.contextWindow)}` : "";
-    return `${dim("context: ")}${used}${window}${dim(" tokens")}`;
+    const level = thinkingLevelOf(stats.thinking);
+    if (!level) {
+      return [stats.thinking ? sanitizeTerminalText(stats.thinking) : dim("off")];
+    }
+    const paint = (cell: ThinkingLevel, text: string) =>
+      this.theme.getThinkingBorderColor
+        ? this.theme.getThinkingBorderColor(cell)(text)
+        : this.theme.fg("accent", text);
+    const supported = stats.thinkingLevels?.filter((item) => THINKING_LEVELS.includes(item));
+    const current = this.theme.bold(paint(level, level));
+    const parts: string[] = [];
+    if (supported && supported.length > 0 && width >= NARROW_WIDTH) {
+      const reached = THINKING_LEVELS.indexOf(level);
+      const gauge = supported
+        .map((cell) => (THINKING_LEVELS.indexOf(cell) <= reached ? paint(cell, "▰") : dim("▱")))
+        .join("");
+      parts.push(`${gauge} ${current}`);
+      const first = supported[0];
+      const last = supported.at(-1);
+      if (first && last) {
+        parts.push(
+          dim(first === last ? `model supports ${first}` : `model range ${first}–${last}`),
+        );
+      }
+    } else {
+      parts.push(current);
+    }
+    if (stats.allowedThinking?.length) {
+      parts.push(dim(`allowed ${stats.allowedThinking.join(", ")}`));
+    }
+    return parts;
+  }
+
+  private contextParts(stats: TranscriptStats, width: number): string[] {
+    const dim = (text: string) => this.theme.fg("dim", text);
+    const context = stats.context;
+    const parts: string[] = [];
+    const percent = context?.percent ?? null;
+    if (percent !== null) {
+      const bar = width >= MIN_CONTEXT_BAR_WIDTH ? `${this.contextBar(percent)} ` : "";
+      parts.push(`${bar}${this.theme.fg(contextColor(percent), formatContextPercent(percent))}`);
+    }
+    if (!context) {
+      parts.push(dim("unavailable after release"));
+    } else {
+      const used = context.tokens === null ? "?" : compactCount(context.tokens);
+      const window = context.contextWindow ? ` / ${compactCount(context.contextWindow)}` : "";
+      parts.push(`${used}${window}${dim(" tokens")}`);
+    }
+    const free = freeTokens(context);
+    if (free !== undefined) parts.push(dim(`${compactCount(free)} free`));
+    const compactions = stats.compactionCount;
+    if (compactions > 0) {
+      parts.push(dim(`${compactions} ${compactions === 1 ? "compaction" : "compactions"}`));
+    }
+    return parts;
+  }
+
+  private runParts(stats: TranscriptStats): string[] {
+    const dim = (text: string) => this.theme.fg("dim", text);
+    return [
+      ...(stats.turnCount !== undefined
+        ? [`${dim("turn ")}${stats.turnCount}/${stats.maxTurns ?? "∞"}`]
+        : []),
+      `${stats.toolUses}${dim(stats.toolUses === 1 ? " tool use" : " tool uses")}`,
+      dim(sanitizeTerminalText(stats.duration)),
+    ];
+  }
+
+  private tokenParts(stats: TranscriptStats): string[] {
+    const usage = stats.lifetimeUsage;
+    if (!usage) return [];
+    const dim = (text: string) => this.theme.fg("dim", text);
+    return [
+      `${compactCount(usage.input)}${dim(" in")}`,
+      `${compactCount(usage.output)}${dim(" out")}`,
+      `${compactCount(usage.cacheWrite)}${dim(" cache write")}`,
+      `${compactCount(usage.input + usage.output + usage.cacheWrite)}${dim(" total")}`,
+    ];
   }
 
   private contextBar(percent: number): string {
@@ -374,24 +512,66 @@ export class TranscriptOverlay implements Component {
     );
   }
 
-  private footer(width: number, totalLines: number, visibleStart: number): string[] {
+  /** Live status on the left; scroll position and keys on the right. */
+  private footer(
+    width: number,
+    stats: TranscriptStats | undefined,
+    totalLines: number,
+    visibleStart: number,
+  ): string[] {
+    const dim = (text: string) => this.theme.fg("dim", text);
     const viewport = this.renderedViewportHeight ?? MIN_VIEWPORT;
     const percent =
       totalLines <= viewport
         ? "100%"
         : `${Math.round(((Math.min(visibleStart, totalLines) + viewport) / totalLines) * 100)}%`;
-    const position = `${totalLines} lines · ${percent}`;
     const controls =
       width < 50
         ? "↑↓/jk scroll · q close"
         : width < 90
           ? "↑↓/jk · PgUp/Dn · q/Esc close"
           : "↑↓/jk · PgUp/PgDn · Home/End · q/Esc/Ctrl+C close";
-    if (visibleWidth(position) + visibleWidth(controls) + 1 > width) {
-      return [this.theme.fg("dim", position), this.theme.fg("dim", controls)];
+    const navigation = dim(`${totalLines} lines · ${percent}   ${controls}`);
+    const full = stats ? this.statusStrip(stats, false) : "";
+    const status = visibleWidth(full) <= width || !stats ? full : this.statusStrip(stats, true);
+    if (!status)
+      return this.splitRow(dim(`${totalLines} lines · ${percent}`), dim(controls), width);
+    if (visibleWidth(status) + visibleWidth(navigation) + 2 <= width) {
+      return [
+        `${status}${" ".repeat(width - visibleWidth(status) - visibleWidth(navigation))}${navigation}`,
+      ];
     }
-    const gap = " ".repeat(width - visibleWidth(position) - visibleWidth(controls));
-    return [this.theme.fg("dim", `${position}${gap}${controls}`)];
+    return [
+      clipToWidth(status, width),
+      ...this.splitRow(dim(`${totalLines} lines · ${percent}`), dim(controls), width),
+    ];
+  }
+
+  /** `● running · high thinking · ctx 42% · turn 7/30`, or `● running · high · 42%` compact. */
+  private statusStrip(stats: TranscriptStats, compact: boolean): string {
+    const dim = (text: string) => this.theme.fg("dim", text);
+    const presentation = statusPresentation(stats.status);
+    const level = thinkingLevelOf(stats.thinking);
+    const thinking = level
+      ? `${this.theme.getThinkingBorderColor ? this.theme.getThinkingBorderColor(level)(level) : level}${compact ? "" : dim(" thinking")}`
+      : undefined;
+    const percent = stats.context?.percent ?? null;
+    const parts = [
+      this.theme.fg(presentation.color, `${statusIcon(stats.status)} ${presentation.text}`),
+      thinking,
+      percent !== null
+        ? `${compact ? "" : dim("ctx ")}${this.theme.fg(contextColor(percent), formatContextPercent(percent))}`
+        : undefined,
+      stats.turnCount !== undefined && !compact
+        ? `${dim("turn ")}${stats.turnCount}/${stats.maxTurns ?? "∞"}`
+        : undefined,
+    ].filter((part): part is string => part !== undefined);
+    return parts.join(dim(" · "));
+  }
+
+  private splitRow(left: string, right: string, width: number): string[] {
+    if (visibleWidth(left) + visibleWidth(right) + 1 > width) return [left, right];
+    return [`${left}${" ".repeat(width - visibleWidth(left) - visibleWidth(right))}${right}`];
   }
 
   private inputWidth(): number {
@@ -403,6 +583,14 @@ export class TranscriptOverlay implements Component {
     const chromeLines = 4 + headerLines + footerLines;
     return Math.max(MIN_VIEWPORT, maxRows - chromeLines);
   }
+}
+
+function statusIcon(status: SubagentStatus): string {
+  return statusPresentation(status).icon || GLYPHS.agentsActive;
+}
+
+function thinkingLevelOf(value: string | undefined): ThinkingLevel | undefined {
+  return THINKING_LEVELS.find((level) => level === value);
 }
 
 function boundedWrap(text: string, width: number, maxLines: number): string[] {

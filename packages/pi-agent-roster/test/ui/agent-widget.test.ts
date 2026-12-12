@@ -576,6 +576,30 @@ describe("AgentWidget — background-only filtering", () => {
     expect(lastContent()).toBeUndefined();
   });
 
+  it("renders a nested foreground child when onSubagentChanged reports it", () => {
+    const records: Subagent[] = [];
+    const { widget, lastContent, renderLines } = setup(records);
+    widget.update();
+    expect(lastContent()).toBeUndefined();
+
+    const child = createTestSubagent({
+      id: "nested",
+      status: "running",
+      completedAt: undefined,
+      description: "nested foreground step",
+      invocation: { runInBackground: false },
+      lineage: { ownerId: "owner", depth: 2, remainingDepth: 0 },
+    });
+    records.push(child);
+    child.markCompleted("done");
+    widget.onSubagentChanged(child);
+
+    expect(typeof lastContent()).toBe("function");
+    const row = renderLines().find((line) => line.includes("nested foreground step"));
+    expect(row).toMatch(/completed · /);
+    expect(row).not.toContain("Background");
+  });
+
   it("renders only background agents when foreground and background agents are mixed", () => {
     const { widget, renderLines } = setup([
       createTestSubagent({

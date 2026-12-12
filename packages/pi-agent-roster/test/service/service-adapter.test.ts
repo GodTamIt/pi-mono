@@ -1,11 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
-import { SubagentsServiceAdapter, toSubagentRecord } from "../../src/service/service-adapter.ts";
+import {
+  SubagentsServiceAdapter,
+  type SubagentsServiceAdapterOptions,
+  toSubagentRecord,
+} from "../../src/service/service-adapter.ts";
 import { makeModel } from "../helpers/make-model.ts";
 import { createTestSubagent } from "../helpers/make-subagent.ts";
 
-function harness(active = true) {
-  const record = createTestSubagent({ id: "child", type: "worker", result: "done" });
+function harness(
+  active = true,
+  options: Partial<SubagentsServiceAdapterOptions> = {},
+  record = createTestSubagent({ id: "child", type: "worker", result: "done" }),
+) {
   const manager = {
     spawn: vi.fn(() => "child"),
     resume: vi.fn().mockResolvedValue(record),
@@ -17,7 +24,7 @@ function harness(active = true) {
     registerWorkspaceProvider: vi.fn(() => vi.fn()),
   };
   const baseline = { cwd: "/child", model: { provider: "p", id: "m" } };
-  const model = makeModel({ provider: "p", id: "m" });
+  const model = makeModel({ provider: "p", id: "m", reasoning: true });
   const modelRegistry = {
     find: (provider: string, id: string) =>
       provider === model.provider && id === model.id ? model : undefined,
@@ -50,7 +57,7 @@ function harness(active = true) {
       ]),
   );
   return {
-    service: new SubagentsServiceAdapter(manager, runtime, { registry }),
+    service: new SubagentsServiceAdapter(manager, runtime, { registry, ...options }),
     manager,
     record,
     baseline,
@@ -72,6 +79,17 @@ describe("toSubagentRecord", () => {
     expect(snapshot).not.toHaveProperty("abortController");
     expect(snapshot).not.toHaveProperty("promise");
     expect(JSON.stringify(snapshot)).not.toContain("abortController");
+  });
+
+  it("exposes where the agent sits in the delegation tree", () => {
+    expect(toSubagentRecord(createTestSubagent())).toMatchObject({
+      parentAgentId: undefined,
+      depth: 1,
+    });
+    const nested = createTestSubagent({
+      lineage: { ownerId: "lead-1", depth: 2, remainingDepth: 0 },
+    });
+    expect(toSubagentRecord(nested)).toMatchObject({ parentAgentId: "lead-1", depth: 2 });
   });
 });
 
@@ -184,5 +202,67 @@ describe("SubagentsServiceAdapter", () => {
     await expect(
       service.resume({ id: "child", task: "new facts", model: "p/m" } as never),
     ).rejects.toThrow(/unsupported request field/);
+  });
+
+  it("accepts and validates a per-child thinking level on spawn and resume", async () => {
+    const { service, manager } = harness();
+
+    service.spawn({ type: "worker", task: "think hard", thinking: "high" });
+    expect(manager.spawn).toHaveBeenLastCalledWith(
+      expect.anything(),
+      "worker",
+      "think hard",
+      expect.objectContaining({
+        thinkingLevel: "high",
+        invocation: expect.objectContaining({ thinking: "high" }),
+      }),
+    );
+    expect(() => service.spawn({ type: "worker", task: "x", thinking: "turbo" as never })).toThrow(
+      /thinking must be one of/,
+    );
+    expect(() => service.spawn({ type: "worker", task: "x", thinking: 3 as never })).toThrow(
+      /thinking/,
+    );
+    expect(manager.spawn).toHaveBeenCalledTimes(1);
+
+    await service.resume({ id: "child", task: "again", thinking: "low" });
+    expect(manager.resume).toHaveBeenLastCalledWith(
+      "child",
+      "again",
+      undefined,
+      { maxTurns: undefined, graceTurns: undefined },
+      expect.objectContaining({ snapshot: expect.objectContaining({ thinking: "low" }) }),
+    );
+  });
+
+  it("spawns with the delegator's lineage and refuses when it has no depth left", () => {
+    const lineage = { depth: 1, remainingDepth: 1 };
+    const lineageFor = vi.fn().mockReturnValueOnce(lineage).mockReturnValueOnce("no depth left");
+    const { service, manager } = harness(true, { lineageFor });
+
+    service.spawn({ type: "worker", task: "nest" });
+    expect(lineageFor).toHaveBeenLastCalledWith(expect.objectContaining({ name: "worker" }));
+    expect(manager.spawn).toHaveBeenLastCalledWith(
+      expect.anything(),
+      "worker",
+      "nest",
+      expect.objectContaining({ lineage }),
+    );
+    expect(() => service.spawn({ type: "worker", task: "nest" })).toThrow("no depth left");
+    expect(manager.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to resume an agent another agent spawned", async () => {
+    const nested = createTestSubagent({
+      id: "child",
+      type: "worker",
+      lineage: { ownerId: "lead-1", depth: 2, remainingDepth: 0 },
+    });
+    const { service, manager } = harness(true, {}, nested);
+
+    await expect(service.resume({ id: "child", task: "continue" })).rejects.toThrow(
+      'Agent "child" was spawned by agent "lead-1"; only that agent can resume it.',
+    );
+    expect(manager.resume).not.toHaveBeenCalled();
   });
 });

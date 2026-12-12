@@ -159,6 +159,8 @@ export function buildEventData(record: Subagent) {
     id: record.id,
     type: record.type,
     description: record.description,
+    parentAgentId: record.ownerId,
+    depth: record.depth,
     stack: record.invocation?.stack,
     model: record.invocation?.modelName,
     thinking: record.invocation?.thinking,
@@ -203,6 +205,8 @@ export class NotificationManager implements NotificationSystem {
     // here, and with no parent run active a nudge would go straight out as an
     // unrecallable followUp.
     if (this.disposed) return;
+    // A nested agent reports to the agent that spawned it, not to this session.
+    if (record.ownerId !== undefined) return;
     // Consumption is domain state on the record; the nudge is a pure
     // announcement. Skip if the parent already pulled the result (enqueue-time
     // guard); emitIndividualNudge re-reads record.consumed when the nudge is
@@ -247,30 +251,34 @@ export class NotificationManager implements NotificationSystem {
 
   private emitIndividualNudge(record: Subagent): void {
     if (record.consumed) return;
-
-    const notification = formatTaskNotification(record);
-    // A never-started agent has no transcript and nothing to collect.
-    const pointerLines = record.stoppedWhileQueued ? "" : this.buildPointerLines(record);
-
-    this.sendMessage(
-      {
-        customType: "subagent-notification",
-        content: notification + pointerLines,
-        display: true,
-        details: buildNotificationDetails(record),
-      },
-      { deliverAs: "followUp", triggerTurn: true },
-    );
+    this.sendMessage(buildCompletionMessage(record), { deliverAs: "followUp", triggerTurn: true });
   }
+}
 
-  /**
-   * The trailing pointer lines: where the transcript lives, and how to collect
-   * the result. The nudge only announces; the parent must pull to collect (and
-   * consume).
-   */
-  private buildPointerLines(record: Subagent): string {
-    const outputFile = record.outputFile;
-    const transcriptLine = outputFile ? `\nFull transcript available at: ${outputFile}` : "";
-    return `${transcriptLine}\nCall get_subagent_result("${record.id}") to collect the full result.`;
-  }
+/** The custom message that announces a background agent's completion to the agent that spawned it. */
+export function buildCompletionMessage(record: Subagent): {
+  customType: string;
+  content: string;
+  display: boolean;
+  details: NotificationDetails;
+} {
+  // A never-started agent has no transcript and nothing to collect.
+  const pointerLines = record.stoppedWhileQueued ? "" : buildPointerLines(record);
+  return {
+    customType: "subagent-notification",
+    content: formatTaskNotification(record) + pointerLines,
+    display: true,
+    details: buildNotificationDetails(record),
+  };
+}
+
+/**
+ * The trailing pointer lines: where the transcript lives, and how to collect
+ * the result. The nudge only announces; the parent must pull to collect (and
+ * consume).
+ */
+function buildPointerLines(record: Subagent): string {
+  const outputFile = record.outputFile;
+  const transcriptLine = outputFile ? `\nFull transcript available at: ${outputFile}` : "";
+  return `${transcriptLine}\nCall get_subagent_result("${record.id}") to collect the full result.`;
 }

@@ -3,7 +3,8 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { Value } from "typebox/value";
 import { describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
-import { AgentTool } from "../../src/tools/agent-tool.ts";
+import { topLevelScope } from "../../src/delegation/scope.ts";
+import { AgentTool, type AgentToolOptions } from "../../src/tools/agent-tool.ts";
 import type { AgentConfig } from "../../src/types.ts";
 import { createToolDeps, createToolDepsWithDisabledBuiltInAgents } from "../helpers/make-deps.ts";
 import { createTestSubagent } from "../helpers/make-subagent.ts";
@@ -20,16 +21,24 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
   } as unknown as ExtensionContext;
 }
 
-function makeTool(deps: ReturnType<typeof createToolDeps>) {
-  return new AgentTool(deps.manager, deps.runtime, deps.settings, deps.registry, deps.agentDir);
+function makeTool(deps: ReturnType<typeof createToolDeps>, options?: AgentToolOptions) {
+  return new AgentTool(
+    deps.manager,
+    deps.runtime,
+    deps.settings,
+    deps.registry,
+    deps.agentDir,
+    options,
+  );
 }
 
 async function execute(
   deps: ReturnType<typeof createToolDeps>,
   params: Record<string, unknown>,
   ctx?: ReturnType<typeof makeCtx>,
+  options?: AgentToolOptions,
 ) {
-  return makeTool(deps).execute(
+  return makeTool(deps, options).execute(
     "tc-1",
     params,
     new AbortController().signal,
@@ -197,6 +206,35 @@ describe("AgentTool", () => {
     expect(def.description).toContain("- utility: utility description");
     expect(def.description).not.toContain("architect description");
     expect(def.description).not.toContain("Use architect");
+  });
+
+  it("marks agents that can delegate and keeps top-level delivery guidance", () => {
+    const registry = new AgentTypeRegistry(
+      () =>
+        new Map<string, AgentConfig>([
+          [
+            "planner",
+            {
+              name: "planner",
+              description: "planner description",
+              systemPrompt: "planner prompt",
+              promptMode: "replace",
+              mode: "subagent",
+              maxDepth: 1,
+            },
+          ],
+        ]),
+    );
+    const def = makeTool(createToolDeps({ registry })).toToolDefinition();
+
+    expect(def.description).toContain("- planner: planner description (can delegate)");
+    expect(def.description).toContain('Agents marked "can delegate" may split their task');
+    expect(def.description).toContain("the user can keep talking to you meanwhile");
+  });
+
+  it("adds no delegation guidance when no agent can delegate", () => {
+    const def = makeTool(createToolDeps()).toToolDefinition();
+    expect(def.description).not.toContain("can delegate");
   });
 
   it("lists the built-in agent guidelines in registry order", () => {
@@ -612,5 +650,104 @@ describe("AgentTool — foreground execution", () => {
       subagent_type: "general-purpose",
     });
     expect(result.content[0]?.text).toContain("spawn failure");
+  });
+});
+
+describe("AgentTool — propagated roster stack", () => {
+  function resumableDeps() {
+    const deps = createToolDeps();
+    const record = createTestSubagent({
+      invocation: { stack: "deep", modelName: "anthropic/lead", thinking: "low" },
+    });
+    record.subagentSession = toSubagentSession(createSubagentSessionStub(createMockSession()));
+    deps.manager.getRecord = vi.fn().mockReturnValue(record);
+    const parentModel = deps.runtime.getModelInfo().parentModel;
+    if (!parentModel) throw new Error("parent model missing");
+    const fallbackModel = { ...parentModel, reasoning: true };
+    const options: AgentToolOptions = {
+      getPropagatedStack: () => ({ stack: "deep", fallbackModel, fallbackThinking: "low" }),
+    };
+    return { deps, options, fallbackModel };
+  }
+
+  it("lets a resume choose its thinking level within the propagated stack", async () => {
+    const { deps, options, fallbackModel } = resumableDeps();
+
+    await execute(
+      deps,
+      { task: "continue", resume: "agent-1", thinking: "high" },
+      undefined,
+      options,
+    );
+
+    expect(deps.manager.resume).toHaveBeenCalledWith(
+      "agent-1",
+      "continue",
+      expect.any(AbortSignal),
+      { maxTurns: undefined, graceTurns: undefined },
+      {
+        model: fallbackModel,
+        snapshot: expect.objectContaining({
+          stack: "deep",
+          modelName: `${fallbackModel.provider}/${fallbackModel.id}`,
+          thinking: "high",
+        }),
+      },
+    );
+  });
+
+  it("still refuses a stack override on resume", async () => {
+    const { deps, options } = resumableDeps();
+
+    const result = await execute(
+      deps,
+      { task: "continue", resume: "agent-1", stack: "fast" },
+      undefined,
+      options,
+    );
+
+    expect(result.content[0]?.text).toBe(
+      "stack and model cannot override the active primary agent's propagated stack.",
+    );
+    expect(deps.manager.resume).not.toHaveBeenCalled();
+  });
+});
+
+describe("AgentTool — delegation scope", () => {
+  it("returns the scope's lineage refusal without spawning", async () => {
+    const deps = createToolDeps();
+    const scope = topLevelScope({ lineageFor: () => 'Primary agent "lead" cannot spawn.' });
+
+    for (const run_in_background of [true, false]) {
+      const result = await execute(
+        deps,
+        { task: "do work", subagent_type: "general-purpose", run_in_background },
+        undefined,
+        { scope },
+      );
+      expect(result.content[0]?.text).toBe('Primary agent "lead" cannot spawn.');
+    }
+    expect(deps.manager.spawn).not.toHaveBeenCalled();
+    expect(deps.manager.spawnForeground).not.toHaveBeenCalled();
+  });
+
+  it("passes the scope's lineage to the spawned child", async () => {
+    const deps = createToolDeps();
+    const lineage = { depth: 1, remainingDepth: 2, propagatedStack: "deep" };
+    const scope = topLevelScope({ lineageFor: () => lineage });
+
+    await execute(
+      deps,
+      { task: "do work", subagent_type: "general-purpose", run_in_background: true },
+      undefined,
+      { scope },
+    );
+
+    expect(deps.manager.spawn).toHaveBeenCalledWith(
+      expect.anything(),
+      "general-purpose",
+      "do work",
+      expect.objectContaining({ lineage }),
+    );
   });
 });

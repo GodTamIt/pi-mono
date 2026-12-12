@@ -8,7 +8,9 @@
 
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { debugLog } from "../debug.ts";
+import type { AwaitedRecord, SubagentLineage } from "../delegation/scope.ts";
 import type { RunConfig } from "../runtime.ts";
 import type { ModelRegistry } from "../session/model-resolver.ts";
 import type {
@@ -61,6 +63,12 @@ export interface SubagentManagerObserver {
   onSubagentCreated(record: Subagent): void;
   /** Fires after a child session is installed, including session replacement on resume. */
   onSubagentSessionCreated?(record: Subagent): void;
+  /**
+   * Fires when a record's displayed state changes without another lifecycle
+   * event: a nested foreground run finished, or an agent started or stopped
+   * waiting on agents it spawned.
+   */
+  onSubagentChanged?(record: Subagent): void;
 }
 
 export interface SubagentManagerOptions {
@@ -77,6 +85,8 @@ export interface SubagentManagerOptions {
   /** Live accessor for the session-retention windows; defaults applied when absent. */
   getRetentionPolicy?: (() => RetentionPolicy) | undefined;
   observer?: SubagentManagerObserver | undefined;
+  /** Parent-scoped delegation tools for a child allowed to spawn its own children. */
+  createDelegationTools?: ((record: Subagent) => ToolDefinition[] | undefined) | undefined;
 }
 
 export interface AgentSpawnConfig {
@@ -100,6 +110,8 @@ export interface AgentSpawnConfig {
   observer?: SubagentLifecycleObserver | undefined;
   /** Parent session identity - grouped fields that travel together from the tool boundary. */
   parentSession?: ParentSessionInfo | undefined;
+  /** Position in the delegation tree; defaults to a direct child of the top-level session. */
+  lineage?: SubagentLineage | undefined;
 }
 
 export class SubagentManager {
@@ -115,7 +127,17 @@ export class SubagentManager {
   private readonly getDefaultModel?: (() => Model<Api> | undefined) | undefined;
   private getRunConfig: (() => RunConfig) | undefined;
   private getRetentionPolicy: (() => RetentionPolicy) | undefined;
+  private readonly createDelegationTools:
+    | ((record: Subagent) => ToolDefinition[] | undefined)
+    | undefined;
   private _workspaceProvider?: WorkspaceProvider | undefined;
+  /** Pending slot reacquisitions, keyed by the suspended agent's ID. */
+  private readonly slotRequests = new Map<string, Promise<void>>();
+  /** The waits each suspended agent is blocked in, with the agents each one ends on. */
+  private readonly blockedWaits = new Map<
+    string,
+    Set<{ readonly awaiting: readonly AwaitedRecord[] }>
+  >();
 
   /** The registered workspace provider, or undefined when none is registered. */
   get workspaceProvider(): WorkspaceProvider | undefined {
@@ -131,6 +153,7 @@ export class SubagentManager {
     this.observer = options.observer;
     this.getRunConfig = options.getRunConfig;
     this.getRetentionPolicy = options.getRetentionPolicy;
+    this.createDelegationTools = options.createDelegationTools;
     // Periodically release the heavy session of terminal agents past their
     // retention window. The lightweight record (with its result) is kept for the
     // session lifetime, so get_subagent_result never misses in-session.
@@ -164,25 +187,40 @@ export class SubagentManager {
         foregroundObserver?.onSessionCreated?.(agent);
       },
       onRunFinished: (agent) => {
+        this.abortDescendants(agent.id);
+        this.requestOwnerSlot(agent);
+        if (!agent.execution.isBackground && agent.ownerId !== undefined) {
+          this.observer?.onSubagentChanged?.(agent);
+        }
         if (agent.execution.isBackground) {
           try {
             this.observer?.onSubagentCompleted(agent);
           } catch (err) {
             debugLog("onSubagentCompleted observer", err);
           }
+          this.routeToOwner(agent);
         }
       },
       onResumeFinished: (agent) => {
+        this.abortDescendants(agent.id);
+        this.requestOwnerSlot(agent);
+        if (!agent.execution.isBackground && agent.ownerId !== undefined) {
+          this.observer?.onSubagentChanged?.(agent);
+        }
         if (agent.execution.isBackground) {
           try {
             this.observer?.onSubagentResumed(agent);
           } catch (err) {
             debugLog("onSubagentResumed observer", err);
           }
+          this.routeToOwner(agent);
         }
       },
       onCompacted: (agent, info) => {
         this.observer?.onSubagentCompacted(agent, info);
+      },
+      onWaitingChanged: (agent) => {
+        this.observer?.onSubagentChanged?.(agent);
       },
     };
   }
@@ -203,6 +241,7 @@ export class SubagentManager {
       type,
       description: options.description,
       invocation: options.invocation ? { ...options.invocation } : undefined,
+      lineage: options.lineage,
       state: new SubagentState({
         status: options.isBackground ? "queued" : "running",
         startedAt: Date.now(),
@@ -265,12 +304,111 @@ export class SubagentManager {
       runConfig: this.getRunConfig?.(),
       workspaceProvider: this._workspaceProvider,
       signal,
+      delegationTools: this.createDelegationTools,
+      activeChildren: (agent) => this.activeChildren(agent.id),
+      whileBlocked: (agent, wait, awaiting) => this.whileBlocked(agent.id, wait, awaiting),
     };
+  }
+
+  /** Active background children `ownerId` spawned. */
+  activeChildren(ownerId: string): Subagent[] {
+    return [...this.agents.values()].filter(
+      (record) => record.ownerId === ownerId && record.isActive() && record.execution.isBackground,
+    );
+  }
+
+  /**
+   * Run `wait` with the agent's concurrency slot released, then take a slot
+   * back ahead of queued work once its last concurrent wait has ended.
+   * `awaiting` names the agents whose settling ends the wait, when known.
+   * Agents without a slot (foreground, resumed, the top-level session) just
+   * run `wait`.
+   */
+  async whileBlocked<T>(
+    id: string,
+    wait: () => Promise<T>,
+    awaiting: readonly AwaitedRecord[] = [],
+  ): Promise<T> {
+    const released = this.limiter.suspend(id);
+    if (!released && !this.limiter.isSuspended(id)) return wait();
+    const waits = this.blockedWaits.get(id) ?? new Set();
+    const entry = { awaiting };
+    waits.add(entry);
+    this.blockedWaits.set(id, waits);
+    if (released) {
+      // The agent held a slot, so any request still recorded was already granted.
+      this.slotRequests.delete(id);
+      this.runAdmissions();
+    }
+    try {
+      return await wait();
+    } finally {
+      waits.delete(entry);
+      if (waits.size === 0) {
+        if (this.blockedWaits.get(id) === waits) this.blockedWaits.delete(id);
+        await this.reacquire(id);
+      }
+    }
+  }
+
+  /** Whether a suspended agent is in a wait that nothing settled has ended yet. */
+  private isBlocked(id: string): boolean {
+    for (const { awaiting } of this.blockedWaits.get(id) ?? []) {
+      if (!awaiting.length || awaiting.every((record) => record.isActive())) return true;
+    }
+    return false;
+  }
+
+  private async reacquire(id: string): Promise<void> {
+    const signal = this.agents.get(id)?.abortController.signal;
+    const granted = this.requestSlot(id);
+    this.runAdmissions();
+    // A stopped agent unwinds without waiting for a slot it no longer needs.
+    const stopped = () => this.limiter.cancelReacquire(id);
+    signal?.addEventListener("abort", stopped, { once: true });
+    if (signal?.aborted) stopped();
+    try {
+      await granted;
+    } finally {
+      signal?.removeEventListener("abort", stopped);
+      if (this.slotRequests.get(id) === granted) this.slotRequests.delete(id);
+    }
+  }
+
+  private requestSlot(id: string): Promise<void> {
+    let request = this.slotRequests.get(id);
+    if (!request) {
+      request = this.limiter.reacquire(id);
+      this.slotRequests.set(id, request);
+    }
+    return request;
+  }
+
+  /** Ask before the child's slot frees; admit() grants it once the owner is no longer blocked. */
+  private requestOwnerSlot(record: Subagent): void {
+    const { ownerId } = record;
+    if (ownerId === undefined || !this.limiter.isSuspended(ownerId)) return;
+    if (this.blockedWaits.has(ownerId)) void this.requestSlot(ownerId);
+  }
+
+  /** Deliver a nested agent's completion to the agent that spawned it. */
+  private routeToOwner(record: Subagent): void {
+    if (record.ownerId === undefined || record.ownerRunEnded) return;
+    this.agents.get(record.ownerId)?.enqueueChildCompletion(record);
+  }
+
+  /** Stop every active agent below `id`; an agent's children cannot outlive its run. */
+  private abortDescendants(id: string): void {
+    for (const record of [...this.agents.values()]) {
+      if (record.ownerId !== id || !record.isActive()) continue;
+      record.markOwnerRunEnded();
+      this.abort(record.id);
+    }
   }
 
   /** Single manager-level runner for every limiter admission. */
   private runAdmissions(): void {
-    for (const id of this.limiter.admit()) void this.runAdmitted(id);
+    for (const id of this.limiter.admit((id) => !this.isBlocked(id))) void this.runAdmitted(id);
   }
 
   private async runAdmitted(id: string): Promise<void> {
@@ -366,7 +504,10 @@ export class SubagentManager {
       return true;
     }
 
-    return record.abort();
+    // Stop the record first, so its stopped children find no run to report to.
+    const stopped = record.abort();
+    this.abortDescendants(id);
+    return stopped;
   }
 
   /**
@@ -429,12 +570,15 @@ export class SubagentManager {
     } catch (err) {
       debugLog("onSubagentCompleted observer", err);
     }
+    this.requestOwnerSlot(record);
+    this.routeToOwner(record);
   }
 
   /** Abort all running and queued agents immediately. */
   abortAll(): number {
     let count = 0;
     for (const record of this.agents.values()) {
+      if (record.isActive() && record.ownerId !== undefined) record.markOwnerRunEnded();
       if (record.status === "queued") {
         record.stopQueued();
         this.limiter.cancel(record.id);

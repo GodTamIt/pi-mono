@@ -35,13 +35,17 @@ export interface WidgetAgent {
   readonly activeTools: ReadonlyMap<string, string>;
   readonly responseText: string;
   readonly contextPercent: number | null;
+  /** The agent that spawned this one; absent when the top-level session did. */
+  readonly ownerId?: string | undefined;
+  /** Children this agent is waiting for after its own turns ended. */
+  readonly waitingOn?: number | undefined;
 }
 
 const MAX_WIDGET_LINES = 12;
 
-type StatusColor = "accent" | "muted" | "success" | "error" | "warning" | "dim";
+export type StatusColor = "accent" | "muted" | "success" | "error" | "warning" | "dim";
 
-function statusPresentation(status: SubagentStatus): {
+export function statusPresentation(status: SubagentStatus): {
   text: string;
   color: StatusColor;
   icon: string;
@@ -75,7 +79,7 @@ function identity(
   const status = statusPresentation(agent.status);
   const modeText = mode ? theme.fg("dim", ` (${mode})`) : "";
   const prefix = icon || status.icon;
-  return `${theme.fg(status.color, prefix)} ${theme.bold(name)}${modeText}  ${theme.fg("dim", "Background · ")}${theme.fg(status.color, status.text)}`.trimStart();
+  return `${theme.fg(status.color, prefix)} ${theme.bold(name)}${modeText}  ${theme.fg("dim", agent.ownerId ? "" : "Background · ")}${theme.fg(status.color, status.text)}`.trimStart();
 }
 
 function shortModel(model: string | undefined): string {
@@ -168,6 +172,8 @@ export function renderRunningLines(
 interface RenderBlock {
   status: SubagentStatus;
   lines: string[];
+  /** Visible ancestors above this agent; 0 for a top-level row. */
+  level: number;
 }
 
 function activeBlock(
@@ -177,8 +183,9 @@ function activeBlock(
   theme: Theme,
   width: number,
   now: number,
+  level: number,
 ): RenderBlock {
-  const contentWidth = Math.max(1, width - 4);
+  const contentWidth = Math.max(1, width - 4 - level * 2);
   const frame =
     agent.status === "running" ? (SPINNER[spinnerFrame % SPINNER.length] ?? "") : GLYPHS.queued;
   const first = identity(agent, registry, theme, frame);
@@ -210,11 +217,18 @@ function activeBlock(
       header = withFacts(compact.filter((_fact, factIndex) => !dropped.has(factIndex)));
     }
   }
+  const waiting = agent.waitingOn
+    ? `waiting for ${agent.waitingOn} agent${agent.waitingOn === 1 ? "" : "s"} · `
+    : "";
   return {
     status: agent.status,
+    level,
     lines: [
       clipToWidth(header, contentWidth),
-      clipToWidth(theme.fg("muted", sanitizeTerminalText(agent.description)), contentWidth),
+      clipToWidth(
+        theme.fg("muted", `${waiting}${sanitizeTerminalText(agent.description)}`),
+        contentWidth,
+      ),
     ],
   };
 }
@@ -224,14 +238,16 @@ function finishedBlock(
   registry: AgentConfigLookup,
   theme: Theme,
   width: number,
+  level: number,
 ): RenderBlock {
-  const contentWidth = Math.max(1, width - 4);
+  const contentWidth = Math.max(1, width - 4 - level * 2);
   const duration = formatMs((agent.completedAt ?? Date.now()) - agent.startedAt);
   const required = `${identity(agent, registry, theme, "")} · ${duration}`;
   const hasError = agent.status === "error" && Boolean(agent.error);
   const detail = sanitizeTerminalText(hasError ? (agent.error ?? "") : agent.description);
   return {
     status: agent.status,
+    level,
     lines: [clipToWidth(`${required} · ${detail}`, contentWidth)],
   };
 }
@@ -259,11 +275,67 @@ function overflowLines(hidden: readonly RenderBlock[], width: number, theme: The
   return packed.map((line, index) => theme.fg("dim", `${index === 0 ? "hidden: " : ""}${line}`));
 }
 
-function decorateBlock(block: RenderBlock, last: boolean, width: number, theme: Theme): string[] {
+/**
+ * Decorate one block. A top-level block opens a branch; nested blocks continue
+ * their top-level ancestor's branch, indented two columns per level.
+ */
+function decorateBlock(
+  block: RenderBlock,
+  lastGroup: boolean,
+  width: number,
+  theme: Theme,
+): string[] {
   return block.lines.map((line, index) => {
-    const prefix = index === 0 ? (last ? "└─ " : "├─ ") : last ? "   " : "│  ";
-    return clipToWidth(theme.fg("dim", prefix) + line, width);
+    const opensBranch = block.level === 0 && index === 0;
+    const branch = opensBranch ? (lastGroup ? "└─ " : "├─ ") : lastGroup ? "   " : "│  ";
+    const nesting =
+      block.level === 0
+        ? ""
+        : index === 0
+          ? `${"  ".repeat(block.level - 1)}↳ `
+          : "  ".repeat(block.level);
+    return clipToWidth(theme.fg("dim", branch + nesting) + line, width);
   });
+}
+
+const STATUS_ORDER: readonly ((agent: WidgetAgent) => boolean)[] = [
+  (agent) => agent.status === "running",
+  (agent) => agent.status === "queued",
+  (agent) => !isActiveStatus(agent.status) && agent.status !== "completed",
+  (agent) => agent.status === "completed",
+];
+
+/** Order siblings running, queued, failed, then completed, keeping input order within each. */
+function byStatus(agents: readonly WidgetAgent[]): WidgetAgent[] {
+  return STATUS_ORDER.flatMap((matches) => agents.filter(matches));
+}
+
+/** Visible agents in tree order, each with its number of visible ancestors. */
+function treeOrder(agents: readonly WidgetAgent[]): Array<{ agent: WidgetAgent; level: number }> {
+  const visible = new Set(agents.map((agent) => agent.id));
+  const children = new Map<string, WidgetAgent[]>();
+  const roots: WidgetAgent[] = [];
+  for (const agent of agents) {
+    if (agent.ownerId && visible.has(agent.ownerId)) {
+      children.set(agent.ownerId, [...(children.get(agent.ownerId) ?? []), agent]);
+    } else {
+      roots.push(agent);
+    }
+  }
+  const ordered: Array<{ agent: WidgetAgent; level: number }> = [];
+  const visit = (agent: WidgetAgent, level: number) => {
+    ordered.push({ agent, level });
+    for (const child of byStatus(children.get(agent.id) ?? [])) visit(child, level + 1);
+  };
+  for (const root of byStatus(roots)) visit(root, 0);
+  return ordered;
+}
+
+/** Lower ranks are hidden first: finished nested rows, finished roots, queued, running. */
+function trimRank(block: RenderBlock): number {
+  if (block.status === "running") return 3;
+  if (block.status === "queued") return 2;
+  return block.level > 0 ? 0 : 1;
 }
 
 export function renderWidgetLines(params: {
@@ -287,24 +359,25 @@ export function renderWidgetLines(params: {
   if (running.length === 0 && queued.length === 0 && finished.length === 0) return [];
 
   const now = Date.now();
-  const terminalErrors = finished.filter((agent) => agent.status !== "completed");
-  const completions = finished.filter((agent) => agent.status === "completed");
-  const blocks = [
-    ...running.map((agent) => activeBlock(agent, registry, spinnerFrame, theme, width, now)),
-    ...queued.map((agent) => activeBlock(agent, registry, spinnerFrame, theme, width, now)),
-    ...terminalErrors.map((agent) => finishedBlock(agent, registry, theme, width)),
-    ...completions.map((agent) => finishedBlock(agent, registry, theme, width)),
-  ];
+  const blocks = treeOrder([...running, ...queued, ...finished]).map(({ agent, level }) =>
+    isActiveStatus(agent.status)
+      ? activeBlock(agent, registry, spinnerFrame, theme, width, now, level)
+      : finishedBlock(agent, registry, theme, width, level),
+  );
 
-  const selected = [...blocks];
+  // Tree order would let finished nested rows push an active agent out of
+  // view, so trim by importance instead, each class from the bottom up.
+  const trimOrder = blocks
+    .map((block, index) => ({ block, index }))
+    .sort((a, b) => trimRank(a.block) - trimRank(b.block) || b.index - a.index);
+  let selected = blocks;
   const hidden: RenderBlock[] = [];
-  while (selected.length > 0) {
-    const bodySize = selected.reduce((sum, block) => sum + block.lines.length, 0);
+  for (const { block } of trimOrder) {
+    const bodySize = selected.reduce((sum, item) => sum + item.lines.length, 0);
     const overflowSize = hidden.length ? overflowLines(hidden, width, theme).length : 0;
     if (bodySize + overflowSize <= MAX_WIDGET_LINES - 1) break;
-    const last = selected.pop();
-    if (!last) break;
-    hidden.unshift(last);
+    hidden.push(block);
+    selected = selected.filter((item) => item !== block);
   }
 
   const activeCount = running.length + queued.length;
@@ -318,9 +391,11 @@ export function renderWidgetLines(params: {
   const headingColor = activeCount ? "accent" : "dim";
   const heading = `${theme.fg(headingColor, headingIcon)} ${theme.bold("Background agents")}  ${headingState}`;
   const lines = [clipToWidth(heading, width)];
+  const lastGroupStart = hidden.length
+    ? selected.length
+    : selected.findLastIndex((block) => block.level === 0);
   selected.forEach((block, index) => {
-    const last = hidden.length === 0 && index === selected.length - 1;
-    lines.push(...decorateBlock(block, last, width, theme));
+    lines.push(...decorateBlock(block, index >= lastGroupStart, width, theme));
   });
   if (hidden.length) {
     const overflow = overflowLines(hidden, width, theme);

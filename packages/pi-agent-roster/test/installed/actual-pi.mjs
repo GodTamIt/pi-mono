@@ -64,7 +64,12 @@ const tasks = {
   queued: "SERVICE_QUEUED_TASK_f388 report queued",
   resume: "RESUME_TASK_01c7 use only your history and this request",
   handoff: "HANDOFF_TASK_7e2b keep working until released",
+  planner: "NESTED_PLANNER_TASK_3b6f delegate to a leaf and report its answer",
+  leaf: "NESTED_LEAF_TASK_d07a report the leaf marker",
 };
+const nestedLeafResult = "NESTED_LEAF_RESULT_5e19";
+const nestedPlannerAnswer = `planner final answer: ${nestedLeafResult}`;
+let nestedPlannerFinalRequest;
 const handoffSteering = "USER_STEERING_b93f answer me while the child keeps working";
 let releaseHandoffChild;
 const handoffChildGate = new Promise((resolve) => {
@@ -196,6 +201,31 @@ function responseFor(context) {
     return fauxAssistantMessage("background first segment ".repeat(30));
   }
   if (text.includes(tasks.queued)) return fauxAssistantMessage("queued child complete");
+  // The planner's own context names the leaf task in its tool call, so match it first.
+  if (text.includes(tasks.planner)) {
+    if (text.includes(nestedLeafResult)) {
+      nestedPlannerFinalRequest = snapshot;
+      return fauxAssistantMessage(nestedPlannerAnswer);
+    }
+    const launched = context.messages.some(
+      (message) => message.role === "toolResult" && message.toolCallId === "planner-tool-call",
+    );
+    if (launched) return fauxAssistantMessage("planner launched leaf");
+    return fauxAssistantMessage(
+      fauxToolCall(
+        "subagent",
+        {
+          task: tasks.leaf,
+          subagent_type: "leaf",
+          description: "nested leaf",
+          run_in_background: true,
+        },
+        { id: "planner-tool-call" },
+      ),
+      { stopReason: "toolUse" },
+    );
+  }
+  if (text.includes(tasks.leaf)) return fauxAssistantMessage(nestedLeafResult);
   throw new Error(`Unexpected faux request: ${text.slice(-500)}`);
 }
 
@@ -209,7 +239,7 @@ const faux = fauxProvider({
   tokensPerSecond: 200,
   tokenSize: { min: 8, max: 8 },
 });
-faux.setResponses(Array.from({ length: 40 }, () => responseFor));
+faux.setResponses(Array.from({ length: 60 }, () => responseFor));
 
 const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
 modelRuntime.registerNativeProvider(faux.provider);
@@ -619,6 +649,124 @@ try {
     "Actual resume event was not published",
   );
 
+  // Nested delegation: a background planner spawns a background leaf through its
+  // injected subagent tool, stays open until the leaf settles, and answers from
+  // the completion delivered into its own session.
+  const { getSubagentsService } = await jiti.import(join(installedPackage, "src", "public.ts"));
+  assert(getSubagentsService() === service, "Public service accessor disagrees with the global");
+  const plannerId = service.spawn({
+    type: "planner",
+    task: tasks.planner,
+    description: "nested planner",
+  });
+  await waitFor(
+    () => service.inspect(plannerId)?.status === "completed",
+    "nested planner completion",
+    10_000,
+  );
+  const plannerRecord = service.inspect(plannerId);
+  const leafRecord = service.listAgents().find((record) => record.task === tasks.leaf);
+  assert(
+    leafRecord?.status === "completed" && leafRecord.result?.startsWith(nestedLeafResult),
+    `Nested leaf did not complete: ${JSON.stringify({ plannerRecord, leafRecord })}`,
+  );
+  assert(
+    plannerRecord.depth === 1 && plannerRecord.parentAgentId === undefined,
+    `Planner lineage was wrong: ${JSON.stringify(plannerRecord)}`,
+  );
+  assert(
+    leafRecord.depth === 2 && leafRecord.parentAgentId === plannerId,
+    `Leaf lineage was wrong: ${JSON.stringify(leafRecord)}`,
+  );
+  const completedIds = lifecycle
+    .filter((entry) => entry.channel === "subagents:completed")
+    .map((entry) => entry.data.id);
+  assert(
+    completedIds.includes(leafRecord.id) &&
+      completedIds.indexOf(leafRecord.id) < completedIds.indexOf(plannerId) &&
+      leafRecord.completedAt <= plannerRecord.completedAt,
+    "Planner completed before its background leaf settled",
+  );
+  // The workspace provider appends its own addendum to each result.
+  assert(
+    plannerRecord.result?.startsWith(nestedPlannerAnswer),
+    `Planner result did not come from its post-notification turn: ${plannerRecord.result}`,
+  );
+  assert(
+    nestedPlannerFinalRequest &&
+      contextText(nestedPlannerFinalRequest).includes(`<task-id>${leafRecord.id}</task-id>`),
+    "Planner's final turn did not start from the leaf completion notification",
+  );
+  const promptedWith = (marker) =>
+    requests.filter((context) => context.systemPrompt?.includes(marker));
+  const managedToolNames = (context) =>
+    (context.tools ?? [])
+      .map((tool) => tool.name)
+      .filter((name) => ["subagent", "get_subagent_result", "steer_subagent"].includes(name));
+  assert(
+    promptedWith("PLANNER_PROMPT_6c2e").every((context) =>
+      managedToolNames(context).includes("subagent"),
+    ),
+    "Planner requests lacked the injected subagent tool",
+  );
+  const leafRequests = promptedWith("LEAF_PROMPT_e91d");
+  assert(
+    leafRequests.length > 0 && leafRequests.every((context) => !managedToolNames(context).length),
+    "Leaf requests reached the model with delegation tools",
+  );
+  assert(
+    plannerRecord.transcriptPath?.endsWith(".jsonl") && leafRecord.transcriptPath,
+    "Nested records omitted transcripts",
+  );
+  const plannerTasksDir = join(plannerRecord.transcriptPath.slice(0, -".jsonl".length), "tasks");
+  assert(
+    leafRecord.transcriptPath.startsWith(plannerTasksDir + sep),
+    `Leaf transcript is outside the planner's task directory: ${leafRecord.transcriptPath}`,
+  );
+
+  const parentRequests = () => promptedWith(sentinels.prompt);
+  await waitFor(
+    () =>
+      parentRequests().some((context) =>
+        contextText(context).includes(`get_subagent_result("${plannerId}")`),
+      ),
+    "parent notification for the planner",
+  );
+  await session.waitForIdle();
+  assert(
+    !parentRequests().some((context) => contextText(context).includes(leafRecord.id)),
+    "Leaf completion was announced to the parent instead of only to the planner",
+  );
+
+  const plannerCwd = workspaceCalls.find((call) => call.agentId === plannerId)?.cwd;
+  const leafCwd = workspaceCalls.find((call) => call.agentId === leafRecord.id)?.cwd;
+  assert(plannerCwd && leafCwd, "Nested runs bypassed the workspace provider");
+  // Neither nested result was collected, so their sessions hold until the
+  // unconsumed retention cap (720 minutes by default).
+  Date.now = () => nativeNow() + 721 * 60_000;
+  try {
+    await waitFor(
+      () =>
+        service.inspect(plannerId)?.conversation === undefined &&
+        service.inspect(leafRecord.id)?.conversation === undefined,
+      "nested session retention release",
+    );
+  } finally {
+    Date.now = nativeNow;
+  }
+  const observedShutdowns = () =>
+    (globalThis[Symbol.for("pi-agent-roster:installed-observer")] ?? [])
+      .filter((entry) => entry.type === "shutdown")
+      .map((entry) => entry.cwd);
+  await waitFor(
+    () => [plannerCwd, leafCwd].every((cwd) => observedShutdowns().includes(cwd)),
+    "nested child session_shutdown",
+  );
+  assert(
+    getSubagentsService() === service,
+    "A child session's roster copy replaced or unpublished the parent's service",
+  );
+
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   const createdSessionCount = lifecycle.filter(
     (entry) => entry.channel === "subagents:child:session-created",
@@ -659,12 +807,18 @@ try {
     "Child session_start lacked configured read access",
   );
   assert(
-    childStarts.every((entry) =>
-      ["subagent", "get_subagent_result", "steer_subagent"].every(
-        (name) => !entry.tools.includes(name),
-      ),
+    childStarts.every(
+      (entry) =>
+        entry.cwd === plannerCwd ||
+        ["subagent", "get_subagent_result", "steer_subagent"].every(
+          (name) => !entry.tools.includes(name),
+        ),
     ),
     "Recursive managed tools were active in a child session",
+  );
+  assert(
+    childStarts.find((entry) => entry.cwd === plannerCwd)?.tools.includes("subagent"),
+    "Delegating child session_start lacked the injected subagent tool",
   );
   const childHookEntries = observedSessions.filter(
     (entry) => entry.type === "before" && entry.cwd.startsWith(childWorkspacePrefix),
@@ -675,12 +829,14 @@ try {
   );
   assertNoParentSentinels(childHookEntries, "child extension hook callback");
   assert(
-    childStarts.every((entry) => entry.prompt.includes("PROJECT_AGENT_PROMPT_594a")),
+    childStarts
+      .filter((entry) => entry.cwd !== plannerCwd && entry.cwd !== leafCwd)
+      .every((entry) => entry.prompt.includes("PROJECT_AGENT_PROMPT_594a")),
     "Child session hook did not observe the project-layer prompt override",
   );
 
   console.log(
-    "Actual Pi layering, classifications, lifecycle, isolation, stacks, invocation-row, identity, steering, resume, persistence, and shutdown checks passed.",
+    "Actual Pi layering, classifications, lifecycle, isolation, stacks, invocation-row, identity, steering, resume, nested delegation, persistence, and shutdown checks passed.",
   );
 } finally {
   session.dispose();

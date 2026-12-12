@@ -12,6 +12,7 @@
 import { readFileSync } from "node:fs";
 import {
   createAgentSession,
+  createEventBus,
   DefaultResourceLoader,
   type ExtensionAPI,
   type ExtensionContext,
@@ -24,6 +25,9 @@ import {
 import { Key } from "@earendil-works/pi-tui";
 import { AgentTypeRegistry } from "./config/agent-types.ts";
 import { CustomAgentDiagnosticReporter, loadCustomAgents } from "./config/custom-agents.ts";
+import { isRosterChildSession, markChildEventBus } from "./delegation/child-marker.ts";
+import { createChildDelegationTools } from "./delegation/child-tools.ts";
+import { topLevelScope } from "./delegation/scope.ts";
 import { InterruptHandler, SessionLifecycleHandler, ToolStartHandler } from "./handlers/index.ts";
 import { createChildLifecyclePublisher } from "./lifecycle/child-lifecycle.ts";
 import { ConcurrencyLimiter } from "./lifecycle/concurrency-limiter.ts";
@@ -45,6 +49,7 @@ import { createExcludedPackagesStorage } from "./session/package-exclusions.ts";
 import { buildAgentPrompt } from "./session/prompts.ts";
 import { deriveSubagentSessionDir } from "./session/session-dir.ts";
 import { SettingsManager } from "./settings.ts";
+import { supportedThinking } from "./stacks/stack-resolver.ts";
 import { AgentTool } from "./tools/agent-tool.ts";
 import { GetResultTool } from "./tools/get-result-tool.ts";
 import { InvocationRowRegistry } from "./tools/invocation-row.ts";
@@ -56,6 +61,8 @@ import { SessionNavigatorHandler } from "./ui/session-navigator.ts";
 import { SubagentsSettingsHandler } from "./ui/subagents-settings.ts";
 
 export default function (pi: ExtensionAPI) {
+  // The parent's copy already manages this child; see child-marker.ts.
+  if (isRosterChildSession(pi.events)) return;
   if (typeof pi.registerFlag === "function") registerPrimaryFlags(pi);
   if (typeof pi.registerMessageRenderer !== "function") return;
 
@@ -128,7 +135,10 @@ export default function (pi: ExtensionAPI) {
       detectEnv,
       getAgentDir,
       createResourceLoader: (opts) =>
-        new DefaultResourceLoader(opts as ConstructorParameters<typeof DefaultResourceLoader>[0]),
+        new DefaultResourceLoader({
+          ...(opts as ConstructorParameters<typeof DefaultResourceLoader>[0]),
+          eventBus: markChildEventBus(createEventBus()),
+        }),
       deriveSessionDir: deriveSubagentSessionDir,
       createSessionManager: (cwd, dir) => SessionManager.create(cwd, dir),
       openSessionManager: (path, cwd) => SessionManager.open(path, undefined, cwd),
@@ -153,6 +163,7 @@ export default function (pi: ExtensionAPI) {
         model,
         thinkingLevel,
         excludeTools,
+        customTools,
         ...rest
       }) =>
         createAgentSession({
@@ -160,6 +171,7 @@ export default function (pi: ExtensionAPI) {
           ...(model === undefined ? {} : { model }),
           ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
           ...(excludeTools === undefined ? {} : { excludeTools }),
+          ...(customTools === undefined ? {} : { customTools }),
           sessionManager: sessionManager as SessionManager,
           resourceLoader: resourceLoader as ResourceLoader,
           modelRuntime: (modelRegistry as unknown as { runtime: ModelRuntime }).runtime,
@@ -192,6 +204,16 @@ export default function (pi: ExtensionAPI) {
     getDefaultModel: () => runtime.getDefaultModel(),
     getRunConfig: () => settings,
     getRetentionPolicy: () => settings,
+    createDelegationTools: (record) =>
+      createChildDelegationTools(record, {
+        manager,
+        registry,
+        settings,
+        stackOverrides: runtime.stackOverrides,
+        events: pi.events,
+        agentDir: getAgentDir(),
+        getModelRegistry: () => runtime.getModelRegistry(),
+      }),
   });
 
   const invocationRows = new InvocationRowRegistry((id) => manager.getRecord(id));
@@ -203,7 +225,9 @@ export default function (pi: ExtensionAPI) {
     registry,
     stackOverrides: runtime.stackOverrides,
     footerStatus,
+    getMaxDepth: () => settings.maxDepth,
   });
+  const topScope = topLevelScope({ lineageFor: (target) => primary.lineageFor(target) });
 
   // Typed service published via Symbol.for() for cross-extension access.
   // Consumers: const { getSubagentsService } = await import("pi-agent-roster");
@@ -215,6 +239,7 @@ export default function (pi: ExtensionAPI) {
     authorizeTarget: (type) => primary.authorizeTarget(type),
     notify: (message) => primary.notify(message),
     getPropagatedStack: () => primary.getPropagatedStack(),
+    lineageFor: (target) => primary.lineageFor(target),
   });
   const unpublishService = publishSubagentsService(service);
 
@@ -281,6 +306,7 @@ export default function (pi: ExtensionAPI) {
         refreshRegistry: () => primary.reconcileBeforeDelegation(),
         authorizeTarget: (type) => primary.authorizeTarget(type),
         getPropagatedStack: () => primary.getPropagatedStack(),
+        scope: topScope,
       },
       invocationRows,
     ).toToolDefinition(),
@@ -288,11 +314,11 @@ export default function (pi: ExtensionAPI) {
 
   // ---- get_subagent_result tool ----
 
-  pi.registerTool(new GetResultTool(manager, registry).toToolDefinition());
+  pi.registerTool(new GetResultTool(manager, registry, topScope).toToolDefinition());
 
   // ---- steer_subagent tool ----
 
-  pi.registerTool(new SteerTool(manager, pi.events).toToolDefinition());
+  pi.registerTool(new SteerTool(manager, pi.events, topScope).toToolDefinition());
 
   pi.registerCommand("agent", {
     description: "Select a primary agent profile",
@@ -346,6 +372,14 @@ export default function (pi: ExtensionAPI) {
         registry,
         cwd: ctx.cwd,
         readFile: (path) => readFileSync(path, "utf8"),
+        thinkingLevels: (modelName) => {
+          const slash = modelName.indexOf("/");
+          if (slash < 1) return undefined;
+          const model = runtime
+            .getModelRegistry()
+            .find(modelName.slice(0, slash), modelName.slice(slash + 1));
+          return model ? supportedThinking(model) : undefined;
+        },
       });
     },
   });

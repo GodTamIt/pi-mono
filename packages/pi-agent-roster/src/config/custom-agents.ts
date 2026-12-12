@@ -187,8 +187,15 @@ function parseAgent(
     throw new Error(`${path}:mode must be primary, subagent, or all`);
   }
   const thinking = parseThinking(fm.thinking, `${path}:thinking`);
+  const allowedThinking = parseAllowedThinking(fm.allowed_thinking, `${path}:allowed_thinking`);
   const stacks = parseStacks(fm.stacks, path);
   const defaultStack = parseDefaultStack(fm.default_stack, stacks, path);
+  if (allowedThinking) {
+    requireAllowedThinking(thinking, allowedThinking, `${path}:thinking`);
+    for (const [name, profile] of stacks) {
+      requireAllowedThinking(profile.thinking, allowedThinking, `${path}:stacks.${name}.thinking`);
+    }
+  }
 
   return {
     id,
@@ -203,6 +210,8 @@ function parseAgent(
     contextFiles: optionalBoolean(fm.context_files, `${path}:context_files`) ?? true,
     model: optionalString(fm.model, `${path}:model`),
     thinking,
+    allowedThinking,
+    maxDepth: parseBoundedInt(fm.max_depth, 0, 16, `${path}:max_depth`),
     maxTurns: parseMaxTurns(fm.max_turns, `${path}:max_turns`),
     graceTurns: parseBoundedInt(fm.grace_turns, 0, 1_000, `${path}:grace_turns`),
     systemPrompt: body.trim(),
@@ -302,6 +311,30 @@ function parseThinking(value: unknown, path: string): ThinkingLevel | undefined 
     throw new Error(`${path} must be a supported thinking level`);
   }
   return thinking as ThinkingLevel;
+}
+
+function parseAllowedThinking(value: unknown, path: string): ThinkingLevel[] | undefined {
+  const items = parseList(value, path, false);
+  if (items === undefined) return undefined;
+  if (items.length === 0) throw new Error(`${path} must list at least one thinking level`);
+  const levels = new Set<ThinkingLevel>();
+  for (const item of items) {
+    const level = parseThinking(item, path);
+    if (!level) continue;
+    if (levels.has(level)) throw new Error(`${path} lists ${JSON.stringify(level)} more than once`);
+    levels.add(level);
+  }
+  return [...levels];
+}
+
+function requireAllowedThinking(
+  thinking: ThinkingLevel | undefined,
+  allowed: readonly ThinkingLevel[],
+  path: string,
+): void {
+  if (thinking && !allowed.includes(thinking)) {
+    throw new Error(`${path} must be one of allowed_thinking: ${allowed.join(", ")}`);
+  }
 }
 
 function parseMaxTurns(value: unknown, path: string): number | undefined {

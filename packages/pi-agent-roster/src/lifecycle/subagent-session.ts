@@ -46,6 +46,12 @@ export interface TurnLoopOptions {
   /** Grace turns after the soft-limit steer message before a hard abort. */
   graceTurns?: number | undefined;
   signal?: AbortSignal | undefined;
+  /**
+   * Runs after the prompt's segment and before the run finishes. Further
+   * segments it starts, such as deliveries of the child's own completed
+   * agents, share the run's turn budgets.
+   */
+  afterPrompt?: ((run: TurnRun) => Promise<void>) | undefined;
 }
 
 /** Session-level facts known at creation, supplied by the factory. */
@@ -95,67 +101,10 @@ export class SubagentSession {
 
   /** Drive the initial run's turn loop; emits `completed` on success. */
   async runTurnLoop(prompt: string, opts: TurnLoopOptions): Promise<TurnLoopResult> {
-    const session = this._session;
-
-    // Track turns for graceful max_turns enforcement.
-    let turnCount = 0;
-    const maxTurns = normalizeMaxTurns(
-      opts.maxTurns ?? this.meta.agentMaxTurns ?? opts.defaultMaxTurns,
-    );
-    const graceTurns = opts.graceTurns ?? this.meta.agentGraceTurns;
-    let softLimitReached = false;
-    let aborted = false;
-
-    const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
-      if (event.type === "turn_end") {
-        turnCount++;
-        if (maxTurns != null) {
-          const isFinalResponse =
-            event.message.role === "assistant" && event.message.stopReason === "stop";
-          if (!softLimitReached && turnCount >= maxTurns && !isFinalResponse) {
-            softLimitReached = true;
-            void session.steer(
-              "You have reached your turn limit. Wrap up immediately: follow your required output format exactly and emit the final answer once.",
-            );
-            if (graceTurns === 0) {
-              aborted = true;
-              void session.abort();
-            }
-          } else if (
-            softLimitReached &&
-            graceTurns !== undefined &&
-            turnCount >= maxTurns + graceTurns &&
-            !isFinalResponse
-          ) {
-            aborted = true;
-            void session.abort();
-          }
-        }
-      }
-    });
-
-    const collector = collectResponseText(session);
-    const cleanupAbort = forwardAbortSignal(session, opts.signal);
-
-    try {
-      await session.prompt(prompt);
-      this.meta.lifecycle.completed({
-        sessionDir: this.meta.sessionDir,
-        agentName: this.meta.agentName,
-        aborted,
-        steered: softLimitReached,
-        stack: this.meta.invocation?.stack,
-        model: this.meta.invocation?.modelName,
-        thinking: this.meta.invocation?.thinking,
-      });
-    } finally {
-      unsubTurns();
-      collector.unsubscribe();
-      cleanupAbort();
-    }
-
-    const responseText = collector.getText().trim() || getLastAssistantText(session);
-    return { responseText, aborted, steered: softLimitReached };
+    const run = new TurnRun(this._session, this.meta, opts);
+    await run.prompt(prompt);
+    await opts.afterPrompt?.(run);
+    return run.finish();
   }
 
   /** Re-prompt the same child-owned session with independently resolved budgets. */
@@ -229,6 +178,123 @@ export class SubagentSession {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- dispose may not exist on all session implementations
     this._session.dispose?.();
     this.meta.lifecycle.disposed({ sessionId: this.meta.sessionId });
+  }
+}
+
+/** A custom message delivered into a child session as its own turn. */
+export interface TurnMessage {
+  customType: string;
+  content: string;
+  display: boolean;
+  details?: unknown;
+}
+
+/** One run of a child session: one or more prompt segments sharing turn budgets. */
+export class TurnRun {
+  private turnCount = 0;
+  private softLimitReached = false;
+  private aborted = false;
+  private responseText = "";
+  private readonly maxTurns: number | undefined;
+  private readonly graceTurns: number | undefined;
+
+  constructor(
+    private readonly session: AgentSession,
+    private readonly meta: SubagentSessionMeta,
+    private readonly opts: TurnLoopOptions,
+  ) {
+    this.maxTurns = normalizeMaxTurns(opts.maxTurns ?? meta.agentMaxTurns ?? opts.defaultMaxTurns);
+    this.graceTurns = opts.graceTurns ?? meta.agentGraceTurns;
+  }
+
+  /** True once the hard turn limit aborted the run or its signal fired. */
+  get exhausted(): boolean {
+    return this.aborted || this.opts.signal?.aborted === true;
+  }
+
+  /** The signal that stops the whole run. */
+  get signal(): AbortSignal | undefined {
+    return this.opts.signal;
+  }
+
+  /** Run one segment that starts from a user prompt. */
+  prompt(text: string): Promise<void> {
+    return this.segment(() => this.session.prompt(text));
+  }
+
+  /** Run one segment that starts from steering text, never run as a command or template. */
+  steer(text: string): Promise<void> {
+    return this.segment(() => this.session.prompt(text, { expandPromptTemplates: false }));
+  }
+
+  /** Run one segment that starts from custom messages, delivered together. */
+  deliver(messages: readonly TurnMessage[]): Promise<void> {
+    return this.segment(async () => {
+      const last = messages.at(-1);
+      if (!last) return;
+      for (const message of messages.slice(0, -1)) {
+        await this.session.sendCustomMessage(message, { triggerTurn: false });
+      }
+      await this.session.sendCustomMessage(last, { triggerTurn: true });
+    });
+  }
+
+  /** Emit `completed` and report the run's outcome. */
+  finish(): TurnLoopResult {
+    this.meta.lifecycle.completed({
+      sessionDir: this.meta.sessionDir,
+      agentName: this.meta.agentName,
+      aborted: this.aborted,
+      steered: this.softLimitReached,
+      stack: this.meta.invocation?.stack,
+      model: this.meta.invocation?.modelName,
+      thinking: this.meta.invocation?.thinking,
+    });
+    return {
+      responseText: this.responseText,
+      aborted: this.aborted,
+      steered: this.softLimitReached,
+    };
+  }
+
+  private async segment(drive: () => Promise<void>): Promise<void> {
+    const session = this.session;
+    const { maxTurns, graceTurns } = this;
+    const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
+      if (event.type !== "turn_end" || maxTurns == null) return;
+      this.turnCount++;
+      const isFinalResponse =
+        event.message.role === "assistant" && event.message.stopReason === "stop";
+      if (!this.softLimitReached && this.turnCount >= maxTurns && !isFinalResponse) {
+        this.softLimitReached = true;
+        void session.steer(
+          "You have reached your turn limit. Wrap up immediately: follow your required output format exactly and emit the final answer once.",
+        );
+        if (graceTurns === 0) {
+          this.aborted = true;
+          void session.abort();
+        }
+      } else if (
+        this.softLimitReached &&
+        graceTurns !== undefined &&
+        this.turnCount >= maxTurns + graceTurns &&
+        !isFinalResponse
+      ) {
+        this.aborted = true;
+        void session.abort();
+      }
+    });
+
+    const collector = collectResponseText(session);
+    const cleanupAbort = forwardAbortSignal(session, this.opts.signal);
+    try {
+      await drive();
+    } finally {
+      unsubTurns();
+      collector.unsubscribe();
+      cleanupAbort();
+    }
+    this.responseText = collector.getText().trim() || getLastAssistantText(session);
   }
 }
 

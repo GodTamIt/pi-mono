@@ -69,7 +69,7 @@ export interface AgentConfig extends AgentIdentity, AgentPromptConfig {
   /** Stable, case-insensitive identity derived from the Markdown filename. */
   id?: string | undefined;
   mode?: AgentMode | undefined;
-  /** Agent identities this primary may delegate to. Omission means unrestricted. */
+  /** Agent identities this agent may delegate to. Omission means unrestricted. */
   allowedAgents?: string[] | undefined;
   stacks?: ReadonlyMap<string, AgentStackProfile> | undefined;
   defaultStack?: string | undefined;
@@ -79,6 +79,13 @@ export interface AgentConfig extends AgentIdentity, AgentPromptConfig {
   contextFiles?: boolean | undefined;
   model?: string | undefined;
   thinking?: ThinkingLevel | undefined;
+  /** Thinking levels callers may select for this agent. Omission means unrestricted. */
+  allowedThinking?: readonly ThinkingLevel[] | undefined;
+  /**
+   * Levels of agents this agent may spawn below itself. Omission means 0 for a
+   * child and unlimited (within the global cap) for a primary.
+   */
+  maxDepth?: number | undefined;
   maxTurns?: number | undefined;
   graceTurns?: number | undefined;
   /** Default for spawn: run in background. undefined = caller decides. */

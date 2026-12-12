@@ -88,8 +88,14 @@ export function resolveAgentStack(options: ResolveAgentStackOptions): AgentStack
     model = resolution;
   }
 
-  const requestedThinking = options.thinking ?? named?.thinking ?? syntheticThinking;
-  const thinking = clampThinking(requestedThinking, model);
+  const thinkingResolution = resolveThinking({
+    agent,
+    model,
+    requested: options.thinking,
+    inherited: named?.thinking ?? syntheticThinking,
+  });
+  if (!thinkingResolution.ok) return thinkingResolution;
+  const thinking = thinkingResolution.thinking;
   return {
     ok: true,
     value: {
@@ -125,24 +131,77 @@ export class AgentStackOverrides {
   }
 }
 
+export type ThinkingResolution =
+  | { ok: true; thinking: ThinkingLevel | undefined }
+  | { ok: false; error: string };
+
+export interface ResolveThinkingOptions {
+  agent: AgentConfig;
+  model: Model<Api> | undefined;
+  /** A level the caller asked for; it must be in the agent's allowlist. */
+  requested?: ThinkingLevel | undefined;
+  /** The level a stack, the agent, or the delegator supplies when none is requested. */
+  inherited?: ThinkingLevel | undefined;
+}
+
+/**
+ * Resolve a child's thinking level within its `allowed_thinking` list and the
+ * model's supported levels. An explicit request outside the list is an error;
+ * an inherited level snaps to the nearest allowed level, preferring lower.
+ */
+export function resolveThinking(options: ResolveThinkingOptions): ThinkingResolution {
+  const { agent, model, requested } = options;
+  const allowed = agent.allowedThinking;
+  if (requested && allowed && !allowed.includes(requested)) {
+    return {
+      ok: false,
+      error: `Agent ${JSON.stringify(agent.name)} does not allow thinking ${JSON.stringify(requested)}. Allowed thinking levels: ${allowed.join(", ")}.`,
+    };
+  }
+  const level = requested ?? options.inherited;
+  if (!allowed) return { ok: true, thinking: clampThinking(level, model) };
+
+  const candidates = model
+    ? allowed.filter((item) => supportedThinking(model).includes(item))
+    : allowed;
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: `Agent ${JSON.stringify(agent.name)} allows thinking levels ${allowed.join(", ")}, but model ${model ? `${model.provider}/${model.id}` : "none"} supports none of them.`,
+    };
+  }
+  return { ok: true, thinking: nearestLevel(level, candidates) };
+}
+
 export function clampThinking(
   thinking: ThinkingLevel | undefined,
   model: Model<Api> | undefined,
 ): ThinkingLevel | undefined {
   if (!thinking || !model) return thinking;
-  const supported = getSupportedThinkingLevels(model).filter(
+  const supported = supportedThinking(model);
+  if (supported.length === 0) return undefined;
+  return nearestLevel(thinking, supported);
+}
+
+/** The thinking levels `model` supports, lowest first, without "off". */
+export function supportedThinking(model: Model<Api>): ThinkingLevel[] {
+  return getSupportedThinkingLevels(model).filter(
     (level): level is ThinkingLevel => level !== "off",
   );
-  if (supported.length === 0) return undefined;
-  if (supported.includes(thinking)) return thinking;
+}
 
-  const requestedIndex = THINKING_ORDER.indexOf(thinking);
-  const lower = [...supported]
-    .sort((a, b) => THINKING_ORDER.indexOf(b) - THINKING_ORDER.indexOf(a))
-    .find((level) => THINKING_ORDER.indexOf(level) <= requestedIndex);
-  return (
-    lower ?? supported.sort((a, b) => THINKING_ORDER.indexOf(a) - THINKING_ORDER.indexOf(b))[0]
+/** The candidate equal to or nearest below `level`, else the lowest candidate. */
+function nearestLevel(
+  level: ThinkingLevel | undefined,
+  candidates: readonly ThinkingLevel[],
+): ThinkingLevel | undefined {
+  const ordered = [...candidates].sort(
+    (a, b) => THINKING_ORDER.indexOf(a) - THINKING_ORDER.indexOf(b),
   );
+  if (!level) return ordered[0];
+  const index = THINKING_ORDER.indexOf(level);
+  const lower = ordered.filter((candidate) => THINKING_ORDER.indexOf(candidate) <= index);
+  return lower.at(-1) ?? ordered[0];
 }
 
 function configuredDefault(agent: AgentConfig): string {
