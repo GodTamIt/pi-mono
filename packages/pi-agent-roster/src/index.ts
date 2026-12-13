@@ -220,12 +220,14 @@ export default function (pi: ExtensionAPI) {
   observer.add(invocationRows);
 
   const footerStatus = new FooterStatus();
+  let registerAgentTool: (() => void) | undefined;
   const primary = new PrimaryController({
     pi,
     registry,
     stackOverrides: runtime.stackOverrides,
     footerStatus,
     getMaxDepth: () => settings.maxDepth,
+    onSelectionChange: () => registerAgentTool?.(),
   });
   const topScope = topLevelScope({ lineageFor: (target) => primary.lineageFor(target) });
 
@@ -294,23 +296,31 @@ export default function (pi: ExtensionAPI) {
 
   // ---- Agent tool ----
 
-  pi.registerTool(
-    new AgentTool(
-      manager,
-      runtime,
-      settings,
-      registry,
-      getAgentDir(),
-      {
-        stackOverrides: runtime.stackOverrides,
-        refreshRegistry: () => primary.reconcileBeforeDelegation(),
-        authorizeTarget: (type) => primary.authorizeTarget(type),
-        getPropagatedStack: () => primary.getPropagatedStack(),
-        scope: topScope,
-      },
-      invocationRows,
-    ).toToolDefinition(),
+  const agentTool = new AgentTool(
+    manager,
+    runtime,
+    settings,
+    registry,
+    getAgentDir(),
+    {
+      stackOverrides: runtime.stackOverrides,
+      refreshRegistry: () => primary.reconcileBeforeDelegation(),
+      authorizeTarget: (type) => primary.authorizeTarget(type),
+      getPropagatedStack: () => primary.getPropagatedStack(),
+      scope: topScope,
+    },
+    invocationRows,
   );
+  // The description follows the primary's stack and the agent definitions, so register
+  // the tool again whenever its text changes.
+  let agentToolDescription: string | undefined;
+  registerAgentTool = () => {
+    const definition = agentTool.toToolDefinition();
+    if (definition.description === agentToolDescription) return;
+    agentToolDescription = definition.description;
+    pi.registerTool(definition);
+  };
+  registerAgentTool();
 
   // ---- get_subagent_result tool ----
 

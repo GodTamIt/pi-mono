@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { TypeListRegistry } from "../../src/tools/helpers.ts";
+import type { TypeListOptions, TypeListRegistry } from "../../src/tools/helpers.ts";
 import {
   buildAgentGuidelines,
   buildDetails,
@@ -151,6 +151,45 @@ describe("buildTypeListText", () => {
     const leafList = buildTypeListText(registry, "/home/.pi");
     expect(leafList).toContain("- planner: Plans work (thinking: low, high)\n");
     expect(leafList).not.toContain("can delegate");
+  });
+
+  it("shows the thinking limit and guidance of the stack each child would run", () => {
+    const registry = makeRegistry({
+      users: ["planner", "worker"],
+      resolve: (name) =>
+        name === "planner"
+          ? {
+              description: "Plans work",
+              model: undefined,
+              stacks: new Map<string, AgentStackProfile>([
+                ["default", { model: "a/b", thinkingGuidance: "Default advice." }],
+                [
+                  "deep",
+                  { model: "a/c", allowedThinking: ["high"], thinkingGuidance: "Deep advice." },
+                ],
+              ]),
+            }
+          : { description: "Does work", model: undefined },
+    });
+    const list = (propagatedStack?: TypeListOptions["propagatedStack"]) =>
+      buildTypeListText(registry, "/home/.pi", { propagatedStack });
+
+    expect(list()).toContain(
+      "- planner: Plans work\n  Thinking guidance: Default advice.\n- worker: Does work\n",
+    );
+    const fallback = {
+      stack: "deep",
+      fallbackAllowedThinking: ["low", "medium"] as const,
+      fallbackThinkingGuidance: "Primary advice.",
+    };
+    expect(list(fallback)).toContain(
+      [
+        "- planner: Plans work (thinking: high)",
+        "  Thinking guidance: Deep advice.",
+        "- worker: Does work (thinking: low, medium)",
+        "  Thinking guidance: Primary advice.",
+      ].join("\n"),
+    );
   });
 
   it("includes agentDir in the trailing hint line", () => {

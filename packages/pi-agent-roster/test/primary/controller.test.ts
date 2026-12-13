@@ -105,17 +105,20 @@ function harness(
   } as unknown as ExtensionContext;
   const overrides = new AgentStackOverrides();
   const footerStatus = new FooterStatus();
+  const onSelectionChange = vi.fn();
   const controller = new PrimaryController({
     pi,
     registry,
     stackOverrides: overrides,
     footerStatus,
     getMaxDepth,
+    onSelectionChange,
   });
   return {
     controller,
     ctx,
     pi,
+    onSelectionChange,
     registry,
     overrides,
     calls,
@@ -371,10 +374,18 @@ describe("PrimaryController", () => {
     });
   });
 
-  it("propagates the selected stack's allowed_thinking as the children's fallback limit", async () => {
+  it("propagates the selected stack's thinking limit and guidance as the children's fallback", async () => {
     const lead = config({
       stacks: new Map([
-        ["default", { model: "anthropic/primary", thinking: "high", allowedThinking: ["high"] }],
+        [
+          "default",
+          {
+            model: "anthropic/primary",
+            thinking: "high",
+            allowedThinking: ["high"],
+            thinkingGuidance: "Stay at high.",
+          },
+        ],
       ]),
     });
     const h = harness(lead, { [PRIMARY_AGENT_FLAG]: "lead" });
@@ -385,7 +396,30 @@ describe("PrimaryController", () => {
       fallbackModel: primaryModel,
       fallbackThinking: "high",
       fallbackAllowedThinking: ["high"],
+      fallbackThinkingGuidance: "Stay at high.",
     });
+  });
+
+  it("reports each selection change after the new stack takes effect", async () => {
+    const lead = config({
+      stacks: new Map([["light", { model: "anthropic/base", thinking: "low" }]]),
+    });
+    const h = harness(lead);
+    const seen: Array<string | undefined> = [];
+    h.onSelectionChange.mockImplementation(() =>
+      seen.push(h.controller.getPropagatedStack()?.stack),
+    );
+    await h.controller.handleSessionStart(h.ctx);
+    const commandCtx = {
+      ...h.ctx,
+      waitForIdle: vi.fn(async () => undefined),
+    } as unknown as ExtensionCommandContext;
+
+    await h.controller.handleAgentCommand("lead", commandCtx);
+    await h.controller.handleStackCommand("lead light", commandCtx);
+    await h.controller.handleAgentCommand("default", commandCtx);
+
+    expect(seen).toEqual([undefined, "default", "light", undefined]);
   });
 
   it("rejects subagent stack overrides while a primary stack is active", async () => {

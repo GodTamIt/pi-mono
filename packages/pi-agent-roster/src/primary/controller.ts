@@ -48,6 +48,7 @@ interface Selection {
   model: Model<Api>;
   thinking: ThinkingLevel | undefined;
   allowedThinking: readonly ThinkingLevel[] | undefined;
+  thinkingGuidance: string | undefined;
   tools: string[];
   stack: string;
 }
@@ -59,6 +60,8 @@ export interface PrimaryControllerOptions {
   footerStatus: FooterStatus;
   /** Live global `maxDepth` setting; defaults to 2. */
   getMaxDepth?: (() => number) | undefined;
+  /** Called after the selection or agent definitions may have changed. */
+  onSelectionChange?: (() => void) | undefined;
 }
 
 export class PrimaryController {
@@ -449,6 +452,7 @@ export class PrimaryController {
       fallbackModel: this.selected.model,
       fallbackThinking: this.selected.thinking,
       fallbackAllowedThinking: this.selected.allowedThinking,
+      fallbackThinkingGuidance: this.selected.thinkingGuidance,
     };
   }
 
@@ -520,6 +524,7 @@ export class PrimaryController {
       model: stack.model,
       thinking: stack.thinking,
       allowedThinking: stack.allowedThinking,
+      thinkingGuidance: stack.thinkingGuidance,
       tools: [...tools],
       stack: stack.stack,
     };
@@ -584,6 +589,7 @@ export class PrimaryController {
       this.options.pi.setActiveTools(tools);
       this.selected = next;
       this.delegationDenied = undefined;
+      this.options.onSelectionChange?.();
     } catch (error) {
       const rollbackErrors: string[] = [];
       try {
@@ -622,6 +628,7 @@ export class PrimaryController {
     const active = this.options.pi.getActiveTools();
     const desired = this.selected?.tools ?? this.baseline?.tools ?? active;
     this.options.pi.setActiveTools(this.visibleTools(desired, this.selected, desired));
+    this.options.onSelectionChange?.();
   }
 
   private visibleTools(tools: string[], selection = this.selected, desired = tools): string[] {

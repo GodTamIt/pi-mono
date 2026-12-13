@@ -219,6 +219,8 @@ function parseAgent(
   };
 }
 
+const STACK_KEYS = new Set(["model", "thinking", "allowed_thinking", "thinking_guidance"]);
+
 function parseStacks(value: unknown, path: string): ReadonlyMap<string, AgentStackProfile> {
   const result = new Map<string, AgentStackProfile>();
   if (value == null) return result;
@@ -235,9 +237,7 @@ function parseStacks(value: unknown, path: string): ReadonlyMap<string, AgentSta
     normalized.add(id);
     if (!isRecord(profileValue) || Array.isArray(profileValue))
       throw new Error(`${profilePath} must be a mapping`);
-    const unknown = Object.keys(profileValue).filter(
-      (key) => key !== "model" && key !== "thinking" && key !== "allowed_thinking",
-    );
+    const unknown = Object.keys(profileValue).filter((key) => !STACK_KEYS.has(key));
     if (unknown.length) throw new Error(`${profilePath}.${unknown[0]} is not supported`);
     const model = requiredString(profileValue.model, `${profilePath}.model`);
     if (!MODEL_PATTERN.test(model))
@@ -252,10 +252,18 @@ function parseStacks(value: unknown, path: string): ReadonlyMap<string, AgentSta
         `${profilePath}.thinking must be one of allowed_thinking: ${allowedThinking.join(", ")}`,
       );
     }
+    // The tool description shows guidance on one line.
+    const thinkingGuidance = optionalString(
+      profileValue.thinking_guidance,
+      `${profilePath}.thinking_guidance`,
+    )
+      ?.replace(/\s+/g, " ")
+      .trim();
     result.set(name, {
       model,
       ...(thinking ? { thinking } : {}),
       ...(allowedThinking ? { allowedThinking } : {}),
+      ...(thinkingGuidance ? { thinkingGuidance } : {}),
     });
   }
   return result;

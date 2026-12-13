@@ -32,6 +32,8 @@ export interface ResolvedAgentStack {
   thinking?: ThinkingLevel | undefined;
   /** The selected stack's `allowed_thinking`, when it restricts callers. */
   allowedThinking?: readonly ThinkingLevel[] | undefined;
+  /** The selected stack's `thinking_guidance`. */
+  thinkingGuidance?: string | undefined;
   notice?: StackFallbackNotice | undefined;
 }
 
@@ -109,6 +111,7 @@ export function resolveAgentStack(options: ResolveAgentStackOptions): AgentStack
       ...(model ? { modelName: `${model.provider}/${model.id}` } : {}),
       ...(thinking ? { thinking } : {}),
       ...(allowedThinking ? { allowedThinking } : {}),
+      ...(named?.thinkingGuidance ? { thinkingGuidance: named.thinkingGuidance } : {}),
       ...(notice ? { notice } : {}),
     },
   };
@@ -213,9 +216,40 @@ function nearestLevel(
   return lower.at(-1) ?? ordered[0];
 }
 
-/** The `allowed_thinking` of the stack `agent` selects when nothing overrides it. */
-export function defaultAllowedThinking(agent: AgentConfig): readonly ThinkingLevel[] | undefined {
-  return findProfile(agent, configuredDefault(agent))?.allowedThinking;
+/** A stack's limit on, and advice for, the thinking level callers pick. */
+export interface StackThinking {
+  allowedThinking?: readonly ThinkingLevel[] | undefined;
+  thinkingGuidance?: string | undefined;
+}
+
+/** The propagated stack name and the delegator's own limit and advice, used on fallback. */
+export interface PropagatedStackThinking {
+  stack: string;
+  fallbackAllowedThinking?: readonly ThinkingLevel[] | undefined;
+  fallbackThinkingGuidance?: string | undefined;
+}
+
+/**
+ * The thinking limit and advice a new `agent` child runs under: its stack matching the
+ * propagated name, else the delegator's, else the stack it selects when nothing overrides it.
+ */
+export function childStackThinking(
+  agent: AgentConfig,
+  propagated: PropagatedStackThinking | undefined,
+): StackThinking {
+  const profile = propagated
+    ? findProfile(agent, propagated.stack)
+    : findProfile(agent, configuredDefault(agent));
+  if (profile || !propagated) {
+    return {
+      allowedThinking: profile?.allowedThinking,
+      thinkingGuidance: profile?.thinkingGuidance,
+    };
+  }
+  return {
+    allowedThinking: propagated.fallbackAllowedThinking,
+    thinkingGuidance: propagated.fallbackThinkingGuidance,
+  };
 }
 
 function configuredDefault(agent: AgentConfig): string {

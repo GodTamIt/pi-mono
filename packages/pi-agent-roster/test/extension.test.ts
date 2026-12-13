@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import { markChildEventBus } from "../src/delegation/child-marker.ts";
 import extension from "../src/index.ts";
 import { PRIMARY_AGENT_FLAG, PRIMARY_STACK_FLAG } from "../src/public.ts";
+import { makeModel } from "./helpers/make-model.ts";
 import {
   getSubagentsService,
   publishSubagentsService,
@@ -103,6 +104,67 @@ describe("pi-agent-roster extension", () => {
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("registers the subagent tool again when the primary's stack changes its text", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "pi-roster-extension-"));
+    const agents = join(cwd, ".pi", "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(
+      join(agents, "lead.md"),
+      "---\nmode: primary\nstacks:\n  default:\n    model: anthropic/base\n" +
+        "  deep:\n    model: anthropic/base\n---\nLead.",
+    );
+    writeFileSync(
+      join(agents, "worker.md"),
+      "---\ndescription: Works\nstacks:\n  default:\n    model: anthropic/base\n" +
+        "    thinking_guidance: Default advice.\n  deep:\n    model: anthropic/base\n" +
+        "    thinking_guidance: Deep advice.\n---\nWork.",
+    );
+    try {
+      const pi = loadInteractiveExtension();
+      type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
+      type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+      const handlers = new Map<string, EventHandler>(
+        vi.mocked(pi.on).mock.calls as unknown as Array<[string, EventHandler]>,
+      );
+      const commands = new Map<string, { handler: CommandHandler }>(
+        vi.mocked(pi.registerCommand).mock.calls as unknown as Array<
+          [string, { handler: CommandHandler }]
+        >,
+      );
+      const model = makeModel({ id: "base" });
+      const ctx = {
+        cwd,
+        model,
+        modelRegistry: { find: () => model, getAll: () => [model], getAvailable: () => [model] },
+        ui: { notify: vi.fn(), setStatus: vi.fn() },
+        getSystemPrompt: () => "system prompt",
+        waitForIdle: async () => undefined,
+      } as unknown as ExtensionCommandContext;
+      const workerGuidance = () =>
+        vi
+          .mocked(pi.registerTool)
+          .mock.calls.filter(([tool]) => tool.name === "subagent")
+          .map(
+            ([tool]) => /- worker: Works\n {2}Thinking guidance: (.*)/.exec(tool.description)?.[1],
+          );
+
+      await handlers.get("session_start")?.({}, ctx);
+      await commands.get("agent")?.handler("lead", ctx);
+      await commands.get("stack")?.handler("deep", ctx);
+      await commands.get("stack")?.handler("deep", ctx);
+      await commands.get("agent")?.handler("default", ctx);
+
+      expect(workerGuidance()).toEqual([
+        undefined,
+        "Default advice.",
+        "Deep advice.",
+        "Default advice.",
+      ]);
+    } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
   });

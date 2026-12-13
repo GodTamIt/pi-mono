@@ -40,6 +40,8 @@ export interface AgentStackProfile {
   thinking?: ThinkingLevel | undefined;
   /** Thinking levels callers may select under this stack. Omission means unrestricted. */
   allowedThinking?: readonly ThinkingLevel[] | undefined;
+  /** Advice shown to callers on which thinking level to pick under this stack. */
+  thinkingGuidance?: string | undefined;
 }
 
 export interface AgentDiagnostic {
@@ -106,6 +108,8 @@ export interface AgentInvocation {
   thinking?: ThinkingLevel | undefined;
   /** The selected stack's `allowed_thinking`; its own children inherit it on fallback. */
   allowedThinking?: readonly ThinkingLevel[] | undefined;
+  /** The selected stack's `thinking_guidance`; its own children inherit it on fallback. */
+  thinkingGuidance?: string | undefined;
   maxTurns?: number | undefined;
   graceTurns?: number | undefined;
   stack?: string | undefined;

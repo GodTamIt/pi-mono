@@ -176,10 +176,18 @@ describe("createChildDelegationTools", () => {
     );
   });
 
-  it("holds a grandchild without a matching stack to the child's stack thinking limit", async () => {
+  it("holds a grandchild without a matching stack to the child's stack limit and guidance", async () => {
     const record = leadRecord({ depth: 1, remainingDepth: 1, propagatedStack: "open" });
-    record.invocation = { ...record.invocation, allowedThinking: ["low", "medium"] };
+    record.invocation = {
+      ...record.invocation,
+      allowedThinking: ["low", "medium"],
+      thinkingGuidance: "Use medium for anything non-trivial.",
+    };
     const { tools, manager } = harness(record);
+
+    expect(tools?.find((tool) => tool.name === "subagent")?.description).toContain(
+      "- worker: worker agent (thinking: low, medium)\n  Thinking guidance: Use medium for anything non-trivial.",
+    );
 
     expect(
       await call(tools, "subagent", { subagent_type: "worker", task: "t", thinking: "high" }),
@@ -194,7 +202,10 @@ describe("createChildDelegationTools", () => {
       "t",
       expect.objectContaining({
         thinkingLevel: "medium",
-        invocation: expect.objectContaining({ allowedThinking: ["low", "medium"] }),
+        invocation: expect.objectContaining({
+          allowedThinking: ["low", "medium"],
+          thinkingGuidance: "Use medium for anything non-trivial.",
+        }),
       }),
     );
   });

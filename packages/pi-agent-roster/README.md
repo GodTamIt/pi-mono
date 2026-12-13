@@ -83,7 +83,7 @@ An invalid project override still masks the global definition. Files are scanned
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `display_name` | Label shown in pickers, rows, widgets, reports, and the selected-primary footer status. | Filename |
-| `description` | Short purpose shown to the model and in the TUI. Include which thinking levels to pick; see [Thinking levels](#thinking-levels). | Filename |
+| `description` | Short purpose shown to the model and in the TUI. Put advice on thinking levels in a stack's `thinking_guidance`; see [Thinking levels](#thinking-levels). | Filename |
 | `mode` | `primary`, `subagent`, or `all`. | `subagent` |
 | `enabled` | Keeps a definition discoverable but unavailable when `false`. | `true` |
 | `allowed_agents` | Case-insensitive delegation allowlist used whenever this profile delegates, as the selected primary or as a child. `[]` denies all; omission is unrestricted. | Unrestricted |
@@ -92,7 +92,7 @@ An invalid project override still masks the global definition. Files are scanned
 | `model` | Exact `provider/model` or fuzzy available-model name. | Active parent model |
 | `thinking` | `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. | Active parent level |
 | `max_depth` | Levels of agents this agent may spawn below itself, `0–16`, capped by the `maxDepth` setting. See [Nested delegation](#nested-delegation). | `0` for a child; unlimited for a primary |
-| `stacks` | Named model/thinking profiles, each with `model`, optional `thinking`, and optional `allowed_thinking`. Stack models must use `provider/model` format. Name the go-to profile `default` to select it automatically. | None |
+| `stacks` | Named model/thinking profiles, each with `model`, optional `thinking`, optional `allowed_thinking`, and optional `thinking_guidance`. Stack models must use `provider/model` format. Name the go-to profile `default` to select it automatically. | None |
 | `default_stack` | Optional name of a different stack to select automatically. | `default` |
 | `max_turns` | Soft turn limit, `1–10000`; `0` also means unlimited. | Project/global setting |
 | `grace_turns` | Turns allowed after the wrap-up request, `0–1000`. | Project/global setting |
@@ -163,13 +163,7 @@ When Pi's default primary is active, children continue to resolve independently:
 
 Any delegator, including an active roster primary, may pass `thinking` on a `subagent` call or resume to pick the child's level for that task. A requested level wins over the stack's and agent's levels. Omit it to inherit the level resolved from the stack, the agent, or the delegator.
 
-Models have different effective thinking ranges, and some need at least a certain level to work well. The `subagent` guidance tells the model to follow each agent's `description` when picking a level, so say there which levels suit which tasks:
-
-```yaml
-description: Reviews diffs. Use medium for routine changes and high for concurrency or security work; below medium the model misses cross-file issues.
-```
-
-A stack's `allowed_thinking` restricts what callers may pick while that stack is selected, for example to enforce such a floor. It belongs to the stack rather than the agent because the useful range depends on the stack's model. List levels as a list or comma-separated string; levels may be skipped, and the stack's `thinking` must be in the list:
+Models have different effective thinking ranges, and some need at least a certain level to work well. Each stack can say which levels to pick and restrict them, because the useful range depends on the stack's model:
 
 ```yaml
 stacks:
@@ -177,14 +171,25 @@ stacks:
     model: provider/code-large
     thinking: high
     allowed_thinking: [medium, high]
+    thinking_guidance: Use medium for routine changes and high for concurrency or security work.
   fast:
     model: provider/code-small
     allowed_thinking: [high, xhigh]
+    thinking_guidance: Use high; xhigh only when high misses cross-file issues.
 ```
 
-- A requested level outside the list is rejected with an error naming the stack and its allowed levels. The `subagent` tool description lists the levels of each agent's automatically selected stack, for example `- planner: Plans work (thinking: medium, high; can delegate)`.
+- `thinking_guidance` is free text the model reads when picking a level. It is shown on one line, so line breaks become spaces.
+- `allowed_thinking` restricts what callers may pick while that stack is selected. List levels as a list or comma-separated string; levels may be skipped, and the stack's `thinking` must be in the list. A requested level outside the list is rejected with an error naming the stack and its allowed levels.
+- The `subagent` tool description shows, for each agent, the levels and guidance of the stack its children would run: the stack matching the roster primary's stack, or the automatically selected stack under Pi's default primary. For example:
+
+  ```text
+  - planner: Plans work (thinking: medium, high; can delegate)
+    Thinking guidance: Use medium for routine changes and high for concurrency or security work.
+  ```
+
+  The description is rebuilt when the primary agent or its stack changes.
 - A stack without `allowed_thinking`, including the synthetic `default` fallback, is unrestricted.
-- When a child has no stack matching a propagated stack name and falls back to its delegator's model, the delegator's stack limit comes with it, down any number of nesting levels.
+- When a child has no stack matching a propagated stack name and falls back to its delegator's model, the delegator's stack limit and guidance come with it, down any number of nesting levels.
 - An inherited level outside the list snaps to the nearest allowed level, preferring lower; with nothing lower, it takes the lowest allowed level. An unset inherited level also takes the lowest allowed level.
 - Clamping uses only levels that are both allowed and supported by the resolved model. If none are, resolution fails with an error rather than running at an unapproved level.
 

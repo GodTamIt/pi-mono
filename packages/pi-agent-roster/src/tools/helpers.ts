@@ -1,6 +1,6 @@
 import type { AgentConfigLookup } from "../config/agent-types.ts";
 import { getLifetimeTotal, type LifetimeUsage } from "../lifecycle/usage.ts";
-import { defaultAllowedThinking } from "../stacks/stack-resolver.ts";
+import { childStackThinking, type PropagatedStackThinking } from "../stacks/stack-resolver.ts";
 import { type AgentDetails, formatTokens } from "../ui/display.ts";
 
 /** Parenthetical status note for completed agent result text. */
@@ -88,6 +88,8 @@ export interface TypeListRegistry extends AgentConfigLookup {
 export interface TypeListOptions {
   /** Mark agents that may delegate; omit when the caller's children cannot. */
   showDelegation?: boolean;
+  /** The stack a roster primary propagates; its limits and guidance replace the defaults. */
+  propagatedStack?: PropagatedStackThinking | undefined;
 }
 
 /**
@@ -106,13 +108,14 @@ export function buildTypeListText(
 
   const describe = (name: string, showModel: boolean) => {
     const cfg = registry.resolveAgentConfig(name);
-    const allowedThinking = defaultAllowedThinking(cfg);
+    const { allowedThinking, thinkingGuidance } = childStackThinking(cfg, options.propagatedStack);
     const notes = [
       ...(showModel && cfg.model ? [getModelLabelFromConfig(cfg.model)] : []),
       ...(allowedThinking ? [`thinking: ${allowedThinking.join(", ")}`] : []),
       ...(options.showDelegation && (cfg.maxDepth ?? 0) > 0 ? ["can delegate"] : []),
     ];
-    return `- ${name}: ${cfg.description}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+    const line = `- ${name}: ${cfg.description}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
+    return thinkingGuidance ? `${line}\n  Thinking guidance: ${thinkingGuidance}` : line;
   };
   const defaultDescs = defaultNames.map((name) => describe(name, true));
   const customDescs = userNames.map((name) => describe(name, false));

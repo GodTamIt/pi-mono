@@ -102,6 +102,7 @@ export function createChildDelegationTools(
           fallbackModel,
           fallbackThinking: record.invocation?.thinking,
           fallbackAllowedThinking: record.invocation?.allowedThinking,
+          fallbackThinkingGuidance: record.invocation?.thinkingGuidance,
         };
       },
       scope,

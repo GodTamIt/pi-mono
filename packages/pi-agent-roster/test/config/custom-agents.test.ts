@@ -418,7 +418,7 @@ Review.`,
     expect(diagnostics).toHaveLength(4);
   });
 
-  it("parses per-stack allowed_thinking and max_depth", () => {
+  it("parses per-stack allowed_thinking, thinking_guidance, and max_depth", () => {
     writeAgent(
       "planner",
       [
@@ -432,6 +432,9 @@ Review.`,
         "  fast:",
         "    model: c/d",
         "    allowed_thinking: [medium]",
+        "    thinking_guidance: >-",
+        "      medium for routine plans;",
+        "      high only for cross-package designs.",
         "---",
         "Plan.",
       ].join("\n"),
@@ -445,12 +448,16 @@ Review.`,
       thinking: "high",
       allowedThinking: ["low", "high"],
     });
-    expect(planner?.stacks?.get("fast")).toEqual({ model: "c/d", allowedThinking: ["medium"] });
+    expect(planner?.stacks?.get("fast")).toEqual({
+      model: "c/d",
+      allowedThinking: ["medium"],
+      thinkingGuidance: "medium for routine plans; high only for cross-package designs.",
+    });
     expect(agents.get("worker")?.stacks?.get("default")).toEqual({ model: "a/b" });
     expect(agents.get("worker")?.maxDepth).toBeUndefined();
   });
 
-  it("rejects invalid stack allowed_thinking lists, levels outside them, and the agent-level field", () => {
+  it("rejects invalid stack thinking fields, levels outside the list, and the agent-level list", () => {
     const stack = (body: string) => `stacks:\n  deep:\n    model: a/b\n    ${body}`;
     const cases = {
       empty: stack("allowed_thinking: []"),
@@ -458,6 +465,7 @@ Review.`,
       duplicate: stack("allowed_thinking: [low, low]"),
       outside: stack("allowed_thinking: [low]\n    thinking: high"),
       toplevel: "allowed_thinking: [low]",
+      guidance: stack("thinking_guidance: [high]"),
       depth: "max_depth: 17",
     };
     for (const [name, yaml] of Object.entries(cases)) writeAgent(name, `---\n${yaml}\n---\nBad.`);
@@ -475,6 +483,7 @@ Review.`,
         expect.stringContaining(
           ":allowed_thinking is set per stack; move it under stacks.<name>.allowed_thinking",
         ),
+        expect.stringContaining("stacks.deep.thinking_guidance must be a string"),
         expect.stringContaining("max_depth must be an integer from 0 through 16"),
       ]),
     );

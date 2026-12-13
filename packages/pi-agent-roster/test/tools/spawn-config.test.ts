@@ -412,6 +412,23 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
       expect(own.execution.agentInvocation.allowedThinking).toBeUndefined();
     });
 
+    it("records the selected stack's thinking guidance, or the delegator's on fallback", () => {
+      const options = {
+        propagatedStack: { ...propagatedStack, fallbackThinkingGuidance: "Delegator advice." },
+      };
+      const registry = registryWithStacks({
+        default: { model: "anthropic/child", thinkingGuidance: "Default advice." },
+        open: { model: "anthropic/child", thinkingGuidance: "Open advice." },
+      });
+      const guidance = (result: ReturnType<typeof resolve>) => {
+        if ("error" in result) throw new Error(result.error);
+        return result.execution.agentInvocation.thinkingGuidance;
+      };
+      expect(guidance(resolve(registry, {}, options))).toBe("Open advice.");
+      expect(guidance(resolve(registry, {}, {}))).toBe("Default advice.");
+      expect(guidance(resolve(registryWith({}), {}, options))).toBe("Delegator advice.");
+    });
+
     it("snaps an inherited level to the nearest allowed level, preferring lower", () => {
       const lower = resolve(registryWithStacks({ open: limited(["low", "xhigh"]) }), {});
       if ("error" in lower) throw new Error(lower.error);

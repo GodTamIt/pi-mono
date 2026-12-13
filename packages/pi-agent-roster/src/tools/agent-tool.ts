@@ -93,9 +93,6 @@ export type AgentToolSettings = {
 // ---- Class ----
 
 export class AgentTool {
-  private readonly typeListText: string;
-  private readonly availableTypesText: string;
-  private readonly agentGuidelines: string[];
   private readonly scope: DelegationScope;
 
   constructor(
@@ -103,28 +100,11 @@ export class AgentTool {
     private readonly runtime: AgentToolRuntime,
     private readonly settings: AgentToolSettings,
     private readonly registry: AgentTypeRegistry,
-    agentDir: string,
+    private readonly agentDir: string,
     private readonly options: AgentToolOptions = {},
     private readonly invocationRows?: InvocationRowRegistry | undefined,
   ) {
-    const showDelegation = options.childrenCanDelegate ?? true;
-    this.typeListText = buildTypeListText(registry, agentDir, { showDelegation });
-    this.availableTypesText = registry.getSubagentTypes().join(", ");
     this.scope = options.scope ?? topLevelScope({});
-    const marksDelegation =
-      showDelegation &&
-      registry
-        .getSubagentTypes()
-        .some((name) => (registry.resolveAgentConfig(name).maxDepth ?? 0) > 0);
-    this.agentGuidelines = [
-      ...(marksDelegation
-        ? [
-            '- Agents marked "can delegate" may split their task across their own subagents; ' +
-              "give them the whole problem rather than splitting it for them.",
-          ]
-        : []),
-      ...buildAgentGuidelines(registry),
-    ];
   }
 
   async execute(
@@ -267,9 +247,24 @@ export class AgentTool {
     );
   }
 
+  /**
+   * Build the tool from the current registry and propagated stack. Rebuild it when
+   * either changes: the agent list shows the thinking limit and guidance of the stack
+   * each child would run.
+   */
   toToolDefinition() {
-    const typeListText = this.typeListText;
-    const availableTypesText = this.availableTypesText;
+    const registry = this.registry;
+    const showDelegation = this.options.childrenCanDelegate ?? true;
+    const typeListText = buildTypeListText(registry, this.agentDir, {
+      showDelegation,
+      propagatedStack: this.options.getPropagatedStack?.(),
+    });
+    const availableTypesText = registry.getSubagentTypes().join(", ");
+    const marksDelegation =
+      showDelegation &&
+      registry
+        .getSubagentTypes()
+        .some((name) => (registry.resolveAgentConfig(name).maxDepth ?? 0) > 0);
     const invocationRows = this.invocationRows;
     const getRecord = (id: string) => this.manager.getRecord(id);
 
@@ -291,9 +286,15 @@ export class AgentTool {
           "can keep talking to you meanwhile. Do not poll or wait on it unless your very next " +
           "step requires the result.",
       "- Models have different effective thinking ranges; some need at least a certain level " +
-        "to work well. Most agent descriptions say which thinking levels to pick: follow " +
-        "them, otherwise match the task's difficulty. Omit thinking to use the stack's level.",
-      ...this.agentGuidelines,
+        "to work well. Follow an agent's thinking guidance when it has one, otherwise match " +
+        "the task's difficulty. Omit thinking to use the stack's level.",
+      ...(marksDelegation
+        ? [
+            '- Agents marked "can delegate" may split their task across their own subagents; ' +
+              "give them the whole problem rather than splitting it for them.",
+          ]
+        : []),
+      ...buildAgentGuidelines(registry),
     ].join("\n");
 
     return defineTool({
