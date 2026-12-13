@@ -186,16 +186,14 @@ function parseAgent(
   if (!MODES.has(mode as AgentMode)) {
     throw new Error(`${path}:mode must be primary, subagent, or all`);
   }
+  if (Object.hasOwn(fm, "allowed_thinking")) {
+    throw new Error(
+      `${path}:allowed_thinking is set per stack; move it under stacks.<name>.allowed_thinking`,
+    );
+  }
   const thinking = parseThinking(fm.thinking, `${path}:thinking`);
-  const allowedThinking = parseAllowedThinking(fm.allowed_thinking, `${path}:allowed_thinking`);
   const stacks = parseStacks(fm.stacks, path);
   const defaultStack = parseDefaultStack(fm.default_stack, stacks, path);
-  if (allowedThinking) {
-    requireAllowedThinking(thinking, allowedThinking, `${path}:thinking`);
-    for (const [name, profile] of stacks) {
-      requireAllowedThinking(profile.thinking, allowedThinking, `${path}:stacks.${name}.thinking`);
-    }
-  }
 
   return {
     id,
@@ -210,7 +208,6 @@ function parseAgent(
     contextFiles: optionalBoolean(fm.context_files, `${path}:context_files`) ?? true,
     model: optionalString(fm.model, `${path}:model`),
     thinking,
-    allowedThinking,
     maxDepth: parseBoundedInt(fm.max_depth, 0, 16, `${path}:max_depth`),
     maxTurns: parseMaxTurns(fm.max_turns, `${path}:max_turns`),
     graceTurns: parseBoundedInt(fm.grace_turns, 0, 1_000, `${path}:grace_turns`),
@@ -239,14 +236,27 @@ function parseStacks(value: unknown, path: string): ReadonlyMap<string, AgentSta
     if (!isRecord(profileValue) || Array.isArray(profileValue))
       throw new Error(`${profilePath} must be a mapping`);
     const unknown = Object.keys(profileValue).filter(
-      (key) => key !== "model" && key !== "thinking",
+      (key) => key !== "model" && key !== "thinking" && key !== "allowed_thinking",
     );
     if (unknown.length) throw new Error(`${profilePath}.${unknown[0]} is not supported`);
     const model = requiredString(profileValue.model, `${profilePath}.model`);
     if (!MODEL_PATTERN.test(model))
       throw new Error(`${profilePath}.model must use provider/model format`);
     const thinking = parseThinking(profileValue.thinking, `${profilePath}.thinking`);
-    result.set(name, { model, ...(thinking ? { thinking } : {}) });
+    const allowedThinking = parseAllowedThinking(
+      profileValue.allowed_thinking,
+      `${profilePath}.allowed_thinking`,
+    );
+    if (thinking && allowedThinking && !allowedThinking.includes(thinking)) {
+      throw new Error(
+        `${profilePath}.thinking must be one of allowed_thinking: ${allowedThinking.join(", ")}`,
+      );
+    }
+    result.set(name, {
+      model,
+      ...(thinking ? { thinking } : {}),
+      ...(allowedThinking ? { allowedThinking } : {}),
+    });
   }
   return result;
 }
@@ -325,16 +335,6 @@ function parseAllowedThinking(value: unknown, path: string): ThinkingLevel[] | u
     levels.add(level);
   }
   return [...levels];
-}
-
-function requireAllowedThinking(
-  thinking: ThinkingLevel | undefined,
-  allowed: readonly ThinkingLevel[],
-  path: string,
-): void {
-  if (thinking && !allowed.includes(thinking)) {
-    throw new Error(`${path} must be one of allowed_thinking: ${allowed.join(", ")}`);
-  }
 }
 
 function parseMaxTurns(value: unknown, path: string): number | undefined {

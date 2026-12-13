@@ -9,7 +9,7 @@ import {
   getStatusNote,
   textResult,
 } from "../../src/tools/helpers.ts";
-import type { ThinkingLevel } from "../../src/types.ts";
+import type { AgentStackProfile } from "../../src/types.ts";
 import type { AgentDetails } from "../../src/ui/display.ts";
 import { createTestSubagent } from "../helpers/make-subagent.ts";
 
@@ -23,7 +23,8 @@ function makeRegistry(opts: {
     enabled?: boolean;
     mode?: "primary" | "subagent" | "all";
     toolGuideline?: string;
-    allowedThinking?: readonly ThinkingLevel[];
+    stacks?: ReadonlyMap<string, AgentStackProfile>;
+    defaultStack?: string;
     maxDepth?: number;
   };
 }): TypeListRegistry {
@@ -123,7 +124,7 @@ describe("buildTypeListText", () => {
     expect(result).toContain("- Explore: Fast explorer (claude-haiku-4-5)");
   });
 
-  it("notes allowed thinking levels and, when asked, which agents can delegate", () => {
+  it("notes the default stack's allowed thinking and, when asked, which agents can delegate", () => {
     const registry = makeRegistry({
       defaults: ["Explore"],
       users: ["planner"],
@@ -133,7 +134,11 @@ describe("buildTypeListText", () => {
           : {
               description: "Plans work",
               model: undefined,
-              allowedThinking: ["low", "high"],
+              stacks: new Map([
+                ["deep", { model: "a/b", allowedThinking: ["high"] }],
+                ["quick", { model: "a/c", allowedThinking: ["low", "high"] }],
+              ]),
+              defaultStack: "quick",
               maxDepth: 1,
             },
     });

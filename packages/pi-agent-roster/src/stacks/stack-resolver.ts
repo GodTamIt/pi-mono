@@ -30,6 +30,8 @@ export interface ResolvedAgentStack {
   model: Model<Api> | undefined;
   modelName?: string | undefined;
   thinking?: ThinkingLevel | undefined;
+  /** The selected stack's `allowed_thinking`, when it restricts callers. */
+  allowedThinking?: readonly ThinkingLevel[] | undefined;
   notice?: StackFallbackNotice | undefined;
 }
 
@@ -88,8 +90,11 @@ export function resolveAgentStack(options: ResolveAgentStackOptions): AgentStack
     model = resolution;
   }
 
+  const allowedThinking = named?.allowedThinking;
   const thinkingResolution = resolveThinking({
     agent,
+    stack: selected,
+    allowed: allowedThinking,
     model,
     requested: options.thinking,
     inherited: named?.thinking ?? syntheticThinking,
@@ -103,6 +108,7 @@ export function resolveAgentStack(options: ResolveAgentStackOptions): AgentStack
       model,
       ...(model ? { modelName: `${model.provider}/${model.id}` } : {}),
       ...(thinking ? { thinking } : {}),
+      ...(allowedThinking ? { allowedThinking } : {}),
       ...(notice ? { notice } : {}),
     },
   };
@@ -137,25 +143,28 @@ export type ThinkingResolution =
 
 export interface ResolveThinkingOptions {
   agent: AgentConfig;
+  /** The stack whose `allowed_thinking` applies; named in errors. */
+  stack: string;
+  allowed: readonly ThinkingLevel[] | undefined;
   model: Model<Api> | undefined;
-  /** A level the caller asked for; it must be in the agent's allowlist. */
+  /** A level the caller asked for; it must be in `allowed`. */
   requested?: ThinkingLevel | undefined;
   /** The level a stack, the agent, or the delegator supplies when none is requested. */
   inherited?: ThinkingLevel | undefined;
 }
 
 /**
- * Resolve a child's thinking level within its `allowed_thinking` list and the
- * model's supported levels. An explicit request outside the list is an error;
- * an inherited level snaps to the nearest allowed level, preferring lower.
+ * Resolve a child's thinking level within its stack's `allowed_thinking` list
+ * and the model's supported levels. An explicit request outside the list is an
+ * error; an inherited level snaps to the nearest allowed level, preferring lower.
  */
 export function resolveThinking(options: ResolveThinkingOptions): ThinkingResolution {
-  const { agent, model, requested } = options;
-  const allowed = agent.allowedThinking;
+  const { agent, model, requested, allowed } = options;
+  const label = `Agent ${JSON.stringify(agent.name)} stack ${JSON.stringify(options.stack)}`;
   if (requested && allowed && !allowed.includes(requested)) {
     return {
       ok: false,
-      error: `Agent ${JSON.stringify(agent.name)} does not allow thinking ${JSON.stringify(requested)}. Allowed thinking levels: ${allowed.join(", ")}.`,
+      error: `${label} does not allow thinking ${JSON.stringify(requested)}. Allowed thinking levels: ${allowed.join(", ")}.`,
     };
   }
   const level = requested ?? options.inherited;
@@ -167,7 +176,7 @@ export function resolveThinking(options: ResolveThinkingOptions): ThinkingResolu
   if (candidates.length === 0) {
     return {
       ok: false,
-      error: `Agent ${JSON.stringify(agent.name)} allows thinking levels ${allowed.join(", ")}, but model ${model ? `${model.provider}/${model.id}` : "none"} supports none of them.`,
+      error: `${label} allows thinking levels ${allowed.join(", ")}, but model ${model ? `${model.provider}/${model.id}` : "none"} supports none of them.`,
     };
   }
   return { ok: true, thinking: nearestLevel(level, candidates) };
@@ -202,6 +211,11 @@ function nearestLevel(
   const index = THINKING_ORDER.indexOf(level);
   const lower = ordered.filter((candidate) => THINKING_ORDER.indexOf(candidate) <= index);
   return lower.at(-1) ?? ordered[0];
+}
+
+/** The `allowed_thinking` of the stack `agent` selects when nothing overrides it. */
+export function defaultAllowedThinking(agent: AgentConfig): readonly ThinkingLevel[] | undefined {
+  return findProfile(agent, configuredDefault(agent))?.allowedThinking;
 }
 
 function configuredDefault(agent: AgentConfig): string {

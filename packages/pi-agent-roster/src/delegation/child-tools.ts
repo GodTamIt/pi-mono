@@ -97,7 +97,12 @@ export function createChildDelegationTools(
         const stack = record.lineage.propagatedStack;
         const fallbackModel = model();
         if (!stack || !fallbackModel) return undefined;
-        return { stack, fallbackModel, fallbackThinking: record.invocation?.thinking };
+        return {
+          stack,
+          fallbackModel,
+          fallbackThinking: record.invocation?.thinking,
+          fallbackAllowedThinking: record.invocation?.allowedThinking,
+        };
       },
       scope,
       childrenCanDelegate: record.lineage.remainingDepth > 1,

@@ -57,7 +57,7 @@ export interface TranscriptStats {
   readonly thinking: string | undefined;
   /** Thinking levels the child's model supports, lowest first, when known. */
   readonly thinkingLevels?: readonly ThinkingLevel[] | undefined;
-  /** The agent definition's `allowed_thinking`, when it restricts callers. */
+  /** The run's stack `allowed_thinking`, when it restricts callers. */
   readonly allowedThinking?: readonly ThinkingLevel[] | undefined;
   /** Null once the child session is released; the snapshot has no live window. */
   readonly context: ContextUsageSnapshot | null;

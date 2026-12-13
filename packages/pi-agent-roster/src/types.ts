@@ -38,6 +38,8 @@ export type AgentMode = "primary" | "subagent" | "all";
 export interface AgentStackProfile {
   model: string;
   thinking?: ThinkingLevel | undefined;
+  /** Thinking levels callers may select under this stack. Omission means unrestricted. */
+  allowedThinking?: readonly ThinkingLevel[] | undefined;
 }
 
 export interface AgentDiagnostic {
@@ -79,8 +81,6 @@ export interface AgentConfig extends AgentIdentity, AgentPromptConfig {
   contextFiles?: boolean | undefined;
   model?: string | undefined;
   thinking?: ThinkingLevel | undefined;
-  /** Thinking levels callers may select for this agent. Omission means unrestricted. */
-  allowedThinking?: readonly ThinkingLevel[] | undefined;
   /**
    * Levels of agents this agent may spawn below itself. Omission means 0 for a
    * child and unlimited (within the global cap) for a primary.
@@ -104,6 +104,8 @@ export interface AgentInvocation {
   /** Short display name, e.g. "haiku" — only set when different from parent. */
   modelName?: string | undefined;
   thinking?: ThinkingLevel | undefined;
+  /** The selected stack's `allowed_thinking`; its own children inherit it on fallback. */
+  allowedThinking?: readonly ThinkingLevel[] | undefined;
   maxTurns?: number | undefined;
   graceTurns?: number | undefined;
   stack?: string | undefined;

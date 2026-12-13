@@ -151,7 +151,7 @@ export class SessionNavigatorHandler {
     const modelName = entry.record.invocation?.modelName;
     const thinkingFacts = {
       thinkingLevels: modelName ? safely(() => thinkingLevels?.(modelName)) : undefined,
-      allowedThinking: allowedThinkingOf(registry, entry.record.type),
+      allowedThinking: entry.record.invocation?.allowedThinking,
     };
     await ui.custom<undefined>(
       (tui, theme, _keybindings, done) =>
@@ -176,13 +176,6 @@ export class SessionNavigatorHandler {
       },
     );
   }
-}
-
-function allowedThinkingOf(
-  registry: AgentConfigLookup,
-  type: string,
-): readonly ThinkingLevel[] | undefined {
-  return safely(() => registry.resolveAgentConfig(type).allowedThinking);
 }
 
 /** Header extras are optional: a lookup that fails leaves the field out. */

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
 import { AgentStackOverrides } from "../../src/stacks/stack-resolver.ts";
 import { resolveResumeConfig, resolveSpawnConfig } from "../../src/tools/spawn-config.ts";
-import type { AgentConfig } from "../../src/types.ts";
+import type { AgentConfig, AgentStackProfile, ThinkingLevel } from "../../src/types.ts";
 import { makeModel } from "../helpers/make-model.ts";
 import { TEST_AGENTS } from "../helpers/test-agents.ts";
 
@@ -346,21 +346,79 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
       });
     });
 
-    it("rejects a requested level outside allowed_thinking on both resolution paths", () => {
-      const registry = registryWith({ allowedThinking: ["low", "high"] });
-      const message =
-        'Agent "worker" does not allow thinking "medium". Allowed thinking levels: low, high.';
-      expect(resolve(registry, { thinking: "medium" })).toEqual({ error: message });
-      expect(resolve(registry, { thinking: "medium" }, {})).toEqual({ error: message });
+    function registryWithStacks(stacks: Record<string, AgentStackProfile>) {
+      return registryWith({ stacks: new Map(Object.entries(stacks)) });
+    }
+
+    const limited = (allowedThinking: readonly ThinkingLevel[]): AgentStackProfile => ({
+      model: "anthropic/child",
+      allowedThinking,
+    });
+
+    it("rejects a requested level outside the selected stack's allowed_thinking", () => {
+      const registry = registryWithStacks({
+        default: limited(["low", "high"]),
+        open: limited(["low", "high"]),
+      });
+      const message = (stack: string) =>
+        `Agent "worker" stack "${stack}" does not allow thinking "medium". Allowed thinking levels: low, high.`;
+      expect(resolve(registry, { thinking: "medium" })).toEqual({ error: message("open") });
+      expect(resolve(registry, { thinking: "medium" }, {})).toEqual({ error: message("default") });
+    });
+
+    it("applies each stack's own limit", () => {
+      const registry = registryWithStacks({
+        default: limited(["low"]),
+        deep: limited(["medium", "high"]),
+      });
+      const deep = resolve(registry, { stack: "deep", thinking: "high" }, {});
+      if ("error" in deep) throw new Error(deep.error);
+      expect(deep.execution.agentInvocation).toMatchObject({
+        stack: "deep",
+        thinking: "high",
+        allowedThinking: ["medium", "high"],
+      });
+      expect(resolve(registry, { thinking: "high" }, {})).toEqual({
+        error:
+          'Agent "worker" stack "default" does not allow thinking "high". Allowed thinking levels: low.',
+      });
+    });
+
+    it("applies the delegator's limit only when the child has no matching stack", () => {
+      const options = {
+        propagatedStack: {
+          ...propagatedStack,
+          fallbackAllowedThinking: ["low", "medium"] as const,
+        },
+      };
+      expect(resolve(registryWith({}), { thinking: "high" }, options)).toEqual({
+        error:
+          'Agent "worker" stack "open" does not allow thinking "high". Allowed thinking levels: low, medium.',
+      });
+      const inherited = resolve(registryWith({}), {}, options);
+      if ("error" in inherited) throw new Error(inherited.error);
+      expect(inherited.execution.agentInvocation).toMatchObject({
+        thinking: "medium",
+        allowedThinking: ["low", "medium"],
+      });
+
+      const own = resolve(
+        registryWithStacks({ open: { model: "anthropic/child" } }),
+        { thinking: "high" },
+        options,
+      );
+      if ("error" in own) throw new Error(own.error);
+      expect(own.execution.thinking).toBe("high");
+      expect(own.execution.agentInvocation.allowedThinking).toBeUndefined();
     });
 
     it("snaps an inherited level to the nearest allowed level, preferring lower", () => {
-      const lower = resolve(registryWith({ allowedThinking: ["low", "xhigh"] }), {});
+      const lower = resolve(registryWithStacks({ open: limited(["low", "xhigh"]) }), {});
       if ("error" in lower) throw new Error(lower.error);
       expect(lower.execution.thinking).toBe("low");
 
       const lowest = resolve(
-        registryWith({ allowedThinking: ["medium", "high"] }),
+        registryWithStacks({ open: limited(["medium", "high"]) }),
         {},
         {
           propagatedStack: { ...propagatedStack, fallbackThinking: "minimal" },
@@ -369,7 +427,7 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
       if ("error" in lowest) throw new Error(lowest.error);
       expect(lowest.execution.thinking).toBe("medium");
 
-      const unset = resolve(registryWith({ allowedThinking: ["low", "high"] }), {}, {});
+      const unset = resolve(registryWithStacks({ default: limited(["low", "high"]) }), {}, {});
       if ("error" in unset) throw new Error(unset.error);
       expect(unset.execution.thinking).toBe("low");
     });
@@ -377,15 +435,19 @@ describe("resolveSpawnConfig — stack/model resolution", () => {
     it("rejects an allowlist the resolved model cannot satisfy", () => {
       const plain = makeModel({ provider: "openai", id: "plain" });
       const result = resolve(
-        registryWith({ allowedThinking: ["high"] }),
+        registryWith({}),
         {},
         {
-          propagatedStack: { stack: "open", fallbackModel: plain },
+          propagatedStack: {
+            stack: "open",
+            fallbackModel: plain,
+            fallbackAllowedThinking: ["high"],
+          },
         },
       );
       expect(result).toEqual({
         error:
-          'Agent "worker" allows thinking levels high, but model openai/plain supports none of them.',
+          'Agent "worker" stack "open" allows thinking levels high, but model openai/plain supports none of them.',
       });
     });
   });

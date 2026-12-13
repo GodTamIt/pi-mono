@@ -26,6 +26,8 @@ export interface PropagatedStackSelection {
   stack: string;
   fallbackModel: Model<Api>;
   fallbackThinking?: ThinkingLevel | undefined;
+  /** The delegator's stack limit, applied when the child has no stack by this name. */
+  fallbackAllowedThinking?: readonly ThinkingLevel[] | undefined;
 }
 
 export interface SpawnResolutionOptions {
@@ -177,13 +179,16 @@ export function resolveInvocationForAgent(
   }
 
   if (options.propagatedStack) {
-    const { stack, fallbackModel, fallbackThinking } = options.propagatedStack;
+    const { stack, fallbackModel, fallbackThinking, fallbackAllowedThinking } =
+      options.propagatedStack;
     const childStack = [...(agent.stacks?.keys() ?? [])].find(
       (name) => normalizeStackName(name) === normalizeStackName(stack),
     );
     if (!childStack) {
       const resolvedThinking = resolveThinking({
         agent,
+        stack,
+        allowed: fallbackAllowedThinking,
         model: fallbackModel,
         requested: thinking,
         inherited: fallbackThinking,
@@ -196,6 +201,7 @@ export function resolveInvocationForAgent(
           stack,
           modelName: `${fallbackModel.provider}/${fallbackModel.id}`,
           thinking: resolvedThinking.thinking,
+          allowedThinking: fallbackAllowedThinking,
         },
       };
     }
@@ -219,6 +225,7 @@ export function resolveInvocationForAgent(
         stack: resolved.value.stack,
         modelName: resolved.value.modelName,
         thinking: resolved.value.thinking,
+        allowedThinking: resolved.value.allowedThinking,
       },
     };
   }
@@ -252,6 +259,7 @@ export function resolveInvocationForAgent(
       stack: resolved.value.stack,
       modelName: resolved.value.modelName,
       thinking: resolved.value.thinking,
+      allowedThinking: resolved.value.allowedThinking,
     },
   };
 }

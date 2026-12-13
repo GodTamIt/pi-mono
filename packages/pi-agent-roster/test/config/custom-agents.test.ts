@@ -418,25 +418,46 @@ Review.`,
     expect(diagnostics).toHaveLength(4);
   });
 
-  it("parses allowed_thinking and max_depth", () => {
+  it("parses per-stack allowed_thinking and max_depth", () => {
     writeAgent(
       "planner",
-      "---\nallowed_thinking: low, high\nthinking: high\nmax_depth: 2\n---\nPlan.",
+      [
+        "---",
+        "max_depth: 2",
+        "stacks:",
+        "  default:",
+        "    model: a/b",
+        "    thinking: high",
+        "    allowed_thinking: low, high",
+        "  fast:",
+        "    model: c/d",
+        "    allowed_thinking: [medium]",
+        "---",
+        "Plan.",
+      ].join("\n"),
     );
-    writeAgent("worker", "---\nallowed_thinking: [medium]\n---\nWork.");
+    writeAgent("worker", "---\nstacks:\n  default:\n    model: a/b\n---\nWork.");
     const agents = loadCustomAgents(tmpDir, () => {});
-    expect(agents.get("planner")).toMatchObject({ allowedThinking: ["low", "high"], maxDepth: 2 });
-    expect(agents.get("worker")).toMatchObject({ allowedThinking: ["medium"] });
+    const planner = agents.get("planner");
+    expect(planner?.maxDepth).toBe(2);
+    expect(planner?.stacks?.get("default")).toEqual({
+      model: "a/b",
+      thinking: "high",
+      allowedThinking: ["low", "high"],
+    });
+    expect(planner?.stacks?.get("fast")).toEqual({ model: "c/d", allowedThinking: ["medium"] });
+    expect(agents.get("worker")?.stacks?.get("default")).toEqual({ model: "a/b" });
     expect(agents.get("worker")?.maxDepth).toBeUndefined();
   });
 
-  it("rejects invalid allowed_thinking lists and levels outside them", () => {
+  it("rejects invalid stack allowed_thinking lists, levels outside them, and the agent-level field", () => {
+    const stack = (body: string) => `stacks:\n  deep:\n    model: a/b\n    ${body}`;
     const cases = {
-      empty: "allowed_thinking: []",
-      unsupported: "allowed_thinking: [low, turbo]",
-      duplicate: "allowed_thinking: [low, low]",
-      thinking: "allowed_thinking: [low]\nthinking: high",
-      stack: "allowed_thinking: [low]\nstacks:\n  deep:\n    model: a/b\n    thinking: high",
+      empty: stack("allowed_thinking: []"),
+      unsupported: stack("allowed_thinking: [low, turbo]"),
+      duplicate: stack("allowed_thinking: [low, low]"),
+      outside: stack("allowed_thinking: [low]\n    thinking: high"),
+      toplevel: "allowed_thinking: [low]",
       depth: "max_depth: 17",
     };
     for (const [name, yaml] of Object.entries(cases)) writeAgent(name, `---\n${yaml}\n---\nBad.`);
@@ -445,11 +466,15 @@ Review.`,
     expect(result.size).toBe(0);
     expect(diagnostics).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("allowed_thinking must list at least one thinking level"),
-        expect.stringContaining("allowed_thinking must be a supported thinking level"),
-        expect.stringContaining('allowed_thinking lists "low" more than once'),
-        expect.stringContaining(":thinking must be one of allowed_thinking: low"),
+        expect.stringContaining(
+          "stacks.deep.allowed_thinking must list at least one thinking level",
+        ),
+        expect.stringContaining("stacks.deep.allowed_thinking must be a supported thinking level"),
+        expect.stringContaining('stacks.deep.allowed_thinking lists "low" more than once'),
         expect.stringContaining("stacks.deep.thinking must be one of allowed_thinking: low"),
+        expect.stringContaining(
+          ":allowed_thinking is set per stack; move it under stacks.<name>.allowed_thinking",
+        ),
         expect.stringContaining("max_depth must be an integer from 0 through 16"),
       ]),
     );

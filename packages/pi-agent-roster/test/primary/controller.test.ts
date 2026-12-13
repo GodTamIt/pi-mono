@@ -371,6 +371,23 @@ describe("PrimaryController", () => {
     });
   });
 
+  it("propagates the selected stack's allowed_thinking as the children's fallback limit", async () => {
+    const lead = config({
+      stacks: new Map([
+        ["default", { model: "anthropic/primary", thinking: "high", allowedThinking: ["high"] }],
+      ]),
+    });
+    const h = harness(lead, { [PRIMARY_AGENT_FLAG]: "lead" });
+    await h.controller.handleSessionStart(h.ctx);
+
+    expect(h.controller.getPropagatedStack()).toEqual({
+      stack: "default",
+      fallbackModel: primaryModel,
+      fallbackThinking: "high",
+      fallbackAllowedThinking: ["high"],
+    });
+  });
+
   it("rejects subagent stack overrides while a primary stack is active", async () => {
     const h = harness(config(), { [PRIMARY_AGENT_FLAG]: "lead" });
     await h.controller.handleSessionStart(h.ctx);

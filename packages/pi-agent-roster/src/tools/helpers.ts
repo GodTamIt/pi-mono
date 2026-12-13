@@ -1,5 +1,6 @@
 import type { AgentConfigLookup } from "../config/agent-types.ts";
 import { getLifetimeTotal, type LifetimeUsage } from "../lifecycle/usage.ts";
+import { defaultAllowedThinking } from "../stacks/stack-resolver.ts";
 import { type AgentDetails, formatTokens } from "../ui/display.ts";
 
 /** Parenthetical status note for completed agent result text. */
@@ -105,9 +106,10 @@ export function buildTypeListText(
 
   const describe = (name: string, showModel: boolean) => {
     const cfg = registry.resolveAgentConfig(name);
+    const allowedThinking = defaultAllowedThinking(cfg);
     const notes = [
       ...(showModel && cfg.model ? [getModelLabelFromConfig(cfg.model)] : []),
-      ...(cfg.allowedThinking ? [`thinking: ${cfg.allowedThinking.join(", ")}`] : []),
+      ...(allowedThinking ? [`thinking: ${allowedThinking.join(", ")}`] : []),
       ...(options.showDelegation && (cfg.maxDepth ?? 0) > 0 ? ["can delegate"] : []),
     ];
     return `- ${name}: ${cfg.description}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;

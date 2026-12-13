@@ -47,6 +47,7 @@ interface Selection {
   agent: AgentConfig;
   model: Model<Api>;
   thinking: ThinkingLevel | undefined;
+  allowedThinking: readonly ThinkingLevel[] | undefined;
   tools: string[];
   stack: string;
 }
@@ -447,6 +448,7 @@ export class PrimaryController {
       stack: this.selected.stack,
       fallbackModel: this.selected.model,
       fallbackThinking: this.selected.thinking,
+      fallbackAllowedThinking: this.selected.allowedThinking,
     };
   }
 
@@ -517,6 +519,7 @@ export class PrimaryController {
       agent,
       model: stack.model,
       thinking: stack.thinking,
+      allowedThinking: stack.allowedThinking,
       tools: [...tools],
       stack: stack.stack,
     };

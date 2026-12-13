@@ -176,6 +176,29 @@ describe("createChildDelegationTools", () => {
     );
   });
 
+  it("holds a grandchild without a matching stack to the child's stack thinking limit", async () => {
+    const record = leadRecord({ depth: 1, remainingDepth: 1, propagatedStack: "open" });
+    record.invocation = { ...record.invocation, allowedThinking: ["low", "medium"] };
+    const { tools, manager } = harness(record);
+
+    expect(
+      await call(tools, "subagent", { subagent_type: "worker", task: "t", thinking: "high" }),
+    ).toBe(
+      'Agent "worker" stack "open" does not allow thinking "high". Allowed thinking levels: low, medium.',
+    );
+
+    await call(tools, "subagent", { subagent_type: "worker", task: "t", run_in_background: true });
+    expect(manager.spawn).toHaveBeenCalledWith(
+      expect.anything(),
+      "worker",
+      "t",
+      expect.objectContaining({
+        thinkingLevel: "medium",
+        invocation: expect.objectContaining({ allowedThinking: ["low", "medium"] }),
+      }),
+    );
+  });
+
   it("runs a foreground grandchild with the child's concurrency slot released", async () => {
     const { tools, manager, blockedIds } = harness();
 

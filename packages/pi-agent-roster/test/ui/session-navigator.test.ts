@@ -2,7 +2,7 @@ import { getMarkdownTheme, initTheme } from "@earendil-works/pi-coding-agent";
 import { type Component, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentTypeRegistry } from "../../src/config/agent-types.ts";
-import type { AgentConfig, SessionMessage, ThinkingLevel } from "../../src/types.ts";
+import type { SessionMessage, ThinkingLevel } from "../../src/types.ts";
 import type { TranscriptSource, TranscriptStats } from "../../src/ui/session-navigation.ts";
 import {
   SessionNavigatorHandler,
@@ -10,7 +10,6 @@ import {
   type TranscriptOverlayOptions,
 } from "../../src/ui/session-navigator.ts";
 import { makeNavigable } from "../helpers/make-navigable.ts";
-import { TEST_AGENTS } from "../helpers/test-agents.ts";
 import { fakeSource, mockTui } from "../helpers/transcript-fixtures.ts";
 
 const registry = new AgentTypeRegistry(() => new Map());
@@ -629,28 +628,21 @@ describe("SessionNavigatorHandler", () => {
     );
   });
 
-  function thinkingRegistry(allowedThinking: readonly ThinkingLevel[]) {
-    const base = TEST_AGENTS.get("general-purpose");
-    if (!base) throw new Error("general-purpose fixture missing");
-    const config: AgentConfig = { ...base, allowedThinking };
-    return new AgentTypeRegistry(() => new Map([["general-purpose", config]]));
-  }
-
-  const thinkingRecord = () =>
+  const thinkingRecord = (allowedThinking: readonly ThinkingLevel[]) =>
     makeNavigable({
-      invocation: { modelName: "anthropic/claude-opus", thinking: "medium" },
+      invocation: { modelName: "anthropic/claude-opus", thinking: "medium", allowedThinking },
       getContextUsage: () => ({ tokens: 1_000, contextWindow: 10_000, percent: 10 }),
     });
 
-  it("passes the model's thinking levels and the agent's allowed range to the overlay", async () => {
+  it("passes the model's thinking levels and the run's allowed range to the overlay", async () => {
     const thinkingLevels = vi.fn((): readonly ThinkingLevel[] => ["low", "medium", "high"]);
     const ui = makeUI("live:agent-1");
     await new SessionNavigatorHandler().handle({
       ui,
       mode: "tui",
       hasUI: true,
-      agents: [thinkingRecord()],
-      registry: thinkingRegistry(["low", "medium"]),
+      agents: [thinkingRecord(["low", "medium"])],
+      registry,
       cwd: "/test/cwd",
       readFile: noReadFile,
       thinkingLevels,
@@ -672,8 +664,8 @@ describe("SessionNavigatorHandler", () => {
       ui,
       mode: "tui",
       hasUI: true,
-      agents: [thinkingRecord()],
-      registry: thinkingRegistry(["medium"]),
+      agents: [thinkingRecord(["medium"])],
+      registry,
       cwd: "/test/cwd",
       readFile: noReadFile,
       thinkingLevels: () => {
